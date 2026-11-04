@@ -13,13 +13,14 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
   `collector.py` (bars backfill then incremental, quote), `providers.py` (adapters behind a small interface; `cboe` only),
   `fetch.py` (HTTP fetcher with domain allow-list, symbol check, contact), `store.py` (`market.db`), `settings.py`, `cli.py`,
   `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
+- `install.sh` (venv from the lock files, package, `pip check`) and `setup.sh` (wizard over the CLI; same interface as NewsFeeder's), repo root; `docs/install.md`.
 - `skills/datafeeder/SKILL.md`: how an agent should read prices.
 - `tests/`: pytest, no network (a guard blocks everything but loopback).
 
 ## Environment
 - Python 3.12, always in `.venv` (never install into system Python): `python3.12 -m venv .venv`,
   `.venv/bin/pip install -r requirements.lock -r requirements-mcp.lock && .venv/bin/pip install -e '.[test,mcp]'`.
-- Run tests with `.venv/bin/pytest` (fast, all offline). Dependencies are pinned; ask before adding one and pin it
+- `./install.sh` then `./setup.sh` do the above (`docs/install.md`). Run tests with `.venv/bin/pytest` (fast, all offline). Dependencies are pinned; ask before adding one and pin it
   in `pyproject.toml` and the lock files.
 - Data lives outside the repo: `DATAFEEDER_HOME` (default `~/.datafeeder`), instance via `--instance`. Tests use a temp
   home; never point tests or experiments at a real home you care about. Secrets (tokens) stay outside the repo.
@@ -37,6 +38,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
   writes, handles tokens or changes settings. The token never appears in a result, error or log.
 - The `mcp` package is an optional extra; the core must run (and its tests pass) without importing it.
 - `market.db` keeps the `bars` and `quotes` layout of the trading system's old series store; do not change those tables.
+- `install.sh`/`setup.sh`: idempotent, no sudo, no system pip, never print a token, never enable or choose anything for the user (an empty answer skips); the only network step is the explicit `--collect-once`. Tests: `tests/test_install_setup.py` (stubbed python, temp home).
 - Keep `docs/datafeeder_api.md` in sync with `api.py`; every change ships with tests.
 
 ## Working style

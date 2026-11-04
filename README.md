@@ -15,10 +15,15 @@ DataFeeder imports nothing from the trading system or NewsFeeder (a test enforce
 
 ## Install and run
 
-    python3.12 -m venv .venv
-    .venv/bin/pip install -r requirements.lock && .venv/bin/pip install -e .
-    .venv/bin/pip install -r requirements-mcp.lock && .venv/bin/pip install -e '.[mcp]'   # optional: the agent tools
-    .venv/bin/pip install -e '.[test]' && .venv/bin/pytest                                  # tests, no network
+    ./install.sh            # .venv from the lock files + the package (MCP included; --no-mcp, --with-tests, --dry-run)
+    ./setup.sh              # guided wizard over the CLI: asks each question, an empty answer skips it, no defaults
+
+Both are safe to re-run; details and flags in `docs/install.md`. Scripted setup (nothing is enabled unless you say so):
+
+    ./setup.sh --non-interactive --allow-domain cdn-api.cboe.com --enable-provider cboe:3600:400 \
+               --watch NVDA --watch SOXX --token-file --start --register-mcp
+
+Or by hand with the CLI (`.venv/bin/datafeeder`):
 
     datafeeder providers list                          # nothing is enabled by default; an example is listed
     datafeeder domains allow cdn-api.cboe.com          # you decide which hosts may be fetched
@@ -34,11 +39,14 @@ DataFeeder imports nothing from the trading system or NewsFeeder (a test enforce
     datafeeder tokens create mcp --file ~/.datafeeder/secrets/mcp.token
     claude mcp add datafeeder -- $PWD/.venv/bin/datafeeder mcp
 
+Tests: `./install.sh --with-tests && .venv/bin/pytest` (no network).
+
 Options (also as env vars): `--home` / `DATAFEEDER_HOME` (default `~/.datafeeder`), `--instance` /
 `DATAFEEDER_INSTANCE` (default `default`), `--port` / `DATAFEEDER_PORT` (default 8703; 8803 for instance `live`).
 `python -m datafeeder --instance paper --home DIR --port N` runs the daemon in the foreground.
 
 ## Docs
+- `docs/install.md`: `install.sh` and `setup.sh` (flags, what they do and never do, uninstall, MCP registration).
 - `docs/datafeeder.md`: design, decisions, status, what is not done.
 - `docs/datafeeder_api.md`: the REST contract for consumers (routes, fields, auth, errors).
 - `docs/mcp.md` and `skills/datafeeder/SKILL.md`: the MCP server for agents and the skill that teaches reading it.
