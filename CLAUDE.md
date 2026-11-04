@@ -6,7 +6,10 @@ in its own SQLite `market.db`, serves them over a **read-only REST API** (`/v1`,
 
 Read first: `README.md`, `docs/datafeeder.md` (design, decisions, status), `docs/datafeeder_api.md` (REST contract),
 `docs/mcp.md` (MCP server and skill). If a doc and the code disagree, the code wins; fix the doc.
-Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same structure and rules.
+Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same structure and rules. The trading system
+(`~/agentic_trading`) runs this program as a process (`bin/trading data ...`) and reads bars over REST with a token in
+`<home>/secrets/datafeeder.token`; it never imports it. Not covered yet: bonds/yields, FX, futures, crypto, BMV stocks
+(an instrument type plus providers is the planned next step; ask before changing the symbol format).
 
 ## Layout
 - `src/datafeeder/`: `api.py` (REST), `auth.py` (`df_...` tokens, `datafeeder-auth.db`), `crawler.py` (scheduler),
