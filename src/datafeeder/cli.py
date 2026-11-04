@@ -1,0 +1,465 @@
+"""`datafeeder ...`: the providers, one collection, the stored prices, tokens and the daemon (docs/datafeeder.md).
+
+  datafeeder [--home DIR] [--instance NAME] [--port N] COMMAND
+    run                                              the daemon in the foreground (default when no command is given)
+    start | stop                                     the daemon in the background (pidfile, log file)
+    providers list|enable NAME --interval SECONDS [--backfill-days N]|disable NAME
+    domains list|allow HOST|deny HOST                (the fetcher's domain allow-list)
+    watch list|add SYMBOL...|rm SYMBOL...            (the symbols to collect)
+    contact show|set EMAIL                           (sent in the User-Agent)
+    collect once [SYMBOL...]                         (every enabled provider now; the daemon does this on a schedule)
+    bars SYMBOL [--start D] [--end D] [--limit N]    stored daily bars
+    symbols                                          what is stored, per symbol
+    quote SYMBOL                                     the last stored quote
+    status
+    tokens create NAME [--ttl 30d] [--file PATH]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
+    mcp                                              MCP tool server on stdio for agents (needs the [mcp] extra)
+
+Mechanism vs politics: which providers run, how often, how far back the first run reaches, which domains may be fetched
+and which symbols are collected are the user's choices, stored in `market.db` (settings). Nothing is enabled by default;
+the shipped list (`providers.EXAMPLE_PROVIDERS`) is shown labelled "example, not a recommendation" and a provider becomes
+active only when the user enables it, with an interval the user gives (there is no default interval). All output goes
+through `out`.
+"""
+import argparse
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import timedelta
+from pathlib import Path
+
+from datafeeder import config, daemon, settings
+from datafeeder import providers as providers_mod
+from datafeeder.auth import AuthStore, parse_ttl
+from datafeeder.clock import SystemClock
+from datafeeder.errors import ConfigError, DataFeederError, FeedError
+from datafeeder.fetch import PLACEHOLDER_CONTACT, HttpFetcher, check_symbol, resolve_contact, valid_contact
+from datafeeder.store import MarketStore
+
+ACTOR = "user:cli"
+EXAMPLE_LABEL = providers_mod.EXAMPLE_LABEL
+START_WAIT_S, STOP_WAIT_S = 15, 35
+
+
+def run(args, instance, *, out=print, clock=None, fetcher=None):
+    clock = clock or SystemClock()
+    cmd = args.cmd
+    try:
+        if cmd == "start":
+            return _start(instance, out)
+        if cmd == "stop":
+            return _stop(instance, out)
+        if cmd == "tokens":
+            return _tokens(args, instance, clock, out)
+        if cmd == "mcp":
+            return _mcp(args, instance)
+        store = MarketStore(instance.market_db, clock)
+        try:
+            if cmd == "providers":
+                return _providers(args, store, out)
+            if cmd == "domains":
+                return _domains(args, store, out)
+            if cmd == "watch":
+                return _watch(args, store, out)
+            if cmd == "contact":
+                return _contact(args, store, out)
+            if cmd == "collect":
+                return _collect(args, store, clock, fetcher, out)
+            if cmd == "bars":
+                return _bars(args, store, out)
+            if cmd == "symbols":
+                return _symbols(store, out)
+            if cmd == "quote":
+                return _quote(args, store, out)
+            return _status(instance, store, out)
+        finally:
+            store.close()
+    except (DataFeederError, ValueError) as e:
+        out(f"error: {e}")
+        return 1
+
+
+# ---- providers and domains (user politics, stored in market.db) ------------------------------------------------
+def _providers(args, store, out):
+    stored = settings.stored_providers(store)
+    by_name = {p["name"]: p for p in stored}
+    cmd = args.providers_cmd
+    examples = {e["name"]: e for e in providers_mod.EXAMPLE_PROVIDERS}
+    if cmd == "list":
+        out(f"{'provider':12} {'adapter':10} {'state':9} {'interval':>9} {'backfill':>9}")
+        for p in stored:
+            days = p.get("backfill_days")
+            out(f"{p['name']:12} {p['adapter']:10} {'enabled' if p.get('enabled') else 'disabled':9} "
+                f"{int(p.get('interval_s', 0)):>8}s {(str(days) + 'd') if days else 'all':>9}")
+        shown = [e for e in providers_mod.EXAMPLE_PROVIDERS if e["name"] not in by_name]
+        if shown:
+            out(f"not adopted yet ({EXAMPLE_LABEL}; adopt with: providers enable NAME --interval SECONDS):")
+            for e in shown:
+                out(f"  {e['name']:12} {e['adapter']:10} data is {e['quality']}; needs domain {', '.join(e['hosts'])}")
+        return 0
+    name = args.name
+    if cmd == "enable":
+        if name not in by_name:
+            example = examples.get(name)
+            if example is None:
+                out(f"error: no provider {name!r}; known: {', '.join(sorted(examples))}")
+                return 2
+            by_name[name] = {"name": name, "adapter": example["adapter"]}
+            stored.append(by_name[name])
+        if args.interval is None:
+            out("error: give --interval SECONDS: how often to fetch is your choice, there is no default")
+            return 2
+        if args.interval <= 0:
+            out("error: --interval must be a positive number of seconds")
+            return 2
+        if args.backfill_days is not None and args.backfill_days <= 0:
+            out("error: --backfill-days must be a positive number of days")
+            return 2
+        by_name[name].update(enabled=True, interval_s=args.interval)
+        if args.backfill_days is not None:
+            by_name[name]["backfill_days"] = args.backfill_days
+        by_name[name].setdefault("backfill_days", None)
+    else:
+        if name not in by_name:
+            out(f"error: no stored provider {name!r}")
+            return 2
+        by_name[name]["enabled"] = False
+    changed = store.set_setting(settings.PROVIDERS_KEY, stored, actor=ACTOR, reason=f"providers {cmd} {name}")
+    out(f"{name}: {'enabled, every ' + str(args.interval) + 's' if cmd == 'enable' else 'disabled'}"
+        + ("" if changed else " (no change)"))
+    if cmd == "enable":
+        out("the fetcher reaches only allowed domains: see 'domains list'")
+        if by_name[name].get("backfill_days") is None:
+            out("backfill: everything the provider returns on the first run (set a window with --backfill-days N)")
+    return 0
+
+
+def _domains(args, store, out):
+    current = settings.stored_domains(store)
+    if args.domains_cmd == "list":
+        out(f"allowed ({len(current)}): {' '.join(current) or '-'}")
+        out(f"example list ({EXAMPLE_LABEL}): {' '.join(providers_mod.EXAMPLE_ALLOWED_DOMAINS)}")
+        return 0
+    host = args.host.strip().lower()
+    if not host or "/" in host or " " in host or ":" in host:
+        out("error: give a bare host name, such as cdn.cboe.com")
+        return 2
+    new = sorted(set(current) | {host}) if args.domains_cmd == "allow" else sorted(set(current) - {host})
+    changed = store.set_setting(settings.DOMAINS_KEY, new, actor=ACTOR, reason=f"domains {args.domains_cmd} {host}")
+    out(f"{host}: {'allowed' if args.domains_cmd == 'allow' else 'removed'}" + ("" if changed else " (no change)"))
+    return 0
+
+
+def _symbols_arg(raw, out):
+    """check_symbol for each; None (after printing the error) when one is bad, so nothing is half applied."""
+    syms = []
+    for text in raw:
+        try:
+            syms.append(check_symbol(text))
+        except FeedError as e:
+            out(f"error: {e}")
+            return None
+    return list(dict.fromkeys(syms))
+
+
+def _watch(args, store, out):
+    """The symbols to collect. Nothing is shipped or guessed."""
+    watched = settings.stored_watch(store)
+    if args.watch_cmd == "list":
+        for sym in watched:
+            out(sym)
+        if not watched:
+            out("no watched symbols; add some with: watch add SYMBOL...")
+        return 0
+    syms = _symbols_arg(args.symbols, out)
+    if syms is None:
+        return 2
+    if args.watch_cmd == "rm":
+        missing = [s for s in syms if s not in watched]
+        if missing:
+            out(f"{', '.join(missing)}: not watched")
+            return 2
+        store.set_setting(settings.WATCH_KEY, [s for s in watched if s not in syms], actor=ACTOR, reason=f"watch rm {' '.join(syms)}")
+        out(f"{', '.join(syms)}: removed")
+        return 0
+    changed = store.set_setting(settings.WATCH_KEY, sorted(set(watched) | set(syms)), actor=ACTOR, reason=f"watch add {' '.join(syms)}")
+    out(f"{', '.join(syms)}: watched" + ("" if changed else " (no change)"))
+    return 0
+
+
+def _contact(args, store, out):
+    stored = store.get_setting(settings.CONTACT_KEY, "")
+    if args.contact_cmd == "show":
+        contact, source = resolve_contact(stored)
+        out(f"contact: {contact} ({source})")
+        return 0
+    value = args.email.strip()
+    if not valid_contact(value):
+        out(f"error: give your own e-mail address (not {PLACEHOLDER_CONTACT})")
+        return 2
+    changed = store.set_setting(settings.CONTACT_KEY, value, actor=ACTOR, reason="contact set")
+    out(f"contact: {value}" + ("" if changed else " (no change)"))
+    return 0
+
+
+# ---- collect, read, status ---------------------------------------------------------------------------------------
+def _collect(args, store, clock, fetcher, out):
+    from datafeeder.crawler import Scheduler
+    stored = settings.stored_providers(store)
+    if not [p for p in stored if p.get("enabled")]:
+        out("no provider is enabled; see: datafeeder providers list")
+        return 2
+    symbols = None
+    if args.symbols:
+        symbols = _symbols_arg(args.symbols, out)
+        if symbols is None:
+            return 2
+    elif not settings.stored_watch(store):
+        out("no watched symbols; add some with: datafeeder watch add SYMBOL... (or: collect once SYMBOL...)")
+        return 2
+    if fetcher is None:
+        fetcher = HttpFetcher(settings.stored_domains(store),
+                              contact=resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0])
+    reports = Scheduler(store, fetcher, clock, stored, lambda: settings.stored_watch(store)).collect_once(symbols)
+    failed = 0
+    for name, rep in reports.items():
+        failed += rep.failed or (bool(rep.errors) and rep.symbols_ok == 0)
+        out(f"{name:12} {rep.summary()}")
+        for err in rep.errors[1:5]:
+            out(f"{'':12}   {err[:160]}")
+    return 1 if failed == len(reports) else 0         # one failing provider never fails the run; all failing does
+
+
+def _bars(args, store, out):
+    sym = _symbols_arg([args.symbol], out)
+    if sym is None:
+        return 2
+    rows = store.read_bars(sym[0], "1d", args.start, args.end, args.limit)
+    for b in rows:
+        out(f"{b['ts']} {b['open']:>10.4f} {b['high']:>10.4f} {b['low']:>10.4f} {b['close']:>10.4f} {b['volume']:>14.0f}")
+    if not rows:
+        out(f"no stored bars for {sym[0]}")
+    return 0
+
+
+def _symbols(store, out):
+    rows = store.summary()
+    for r in rows:
+        out(f"{r['symbol']:8} {r['bars']:>6} bars  {r['first_bar'] or '-':10} .. {r['last_bar'] or '-':10}  quote {r['last_quote'] or '-'}")
+    if not rows:
+        out("nothing stored yet; see: datafeeder collect once")
+    return 0
+
+
+def _quote(args, store, out):
+    sym = _symbols_arg([args.symbol], out)
+    if sym is None:
+        return 2
+    q = store.last_quote(sym[0])
+    if q is None:
+        out(f"no stored quote for {sym[0]}")
+        return 1
+    out(f"{q['symbol']} {q['price']} (bid {q['bid']}, ask {q['ask']}, volume {q['volume']}, prev close {q['prev_close']}) "
+        f"at {q['ts']} from {q['source']}")
+    return 0
+
+
+def _status(instance, store, out):
+    providers = settings.stored_providers(store)
+    enabled = sorted(p["name"] for p in providers if p.get("enabled"))
+    watched = settings.stored_watch(store)
+    summary = store.summary()
+    out(f"market.db: {sum(r['bars'] for r in summary)} daily bars in {len(summary)} symbols; "
+        f"enabled providers: {', '.join(enabled) or 'none'}; watched: {len(watched)}")
+    health = {h["source"]: h for h in store.source_health()}
+    for name in sorted(set(health) | {p["name"] for p in providers}):
+        h = health.get(name)
+        state = "-" if h is None else ("ok" if h["ok"] else f"FAILING x{h['consecutive_failures']}")
+        out(f"  {name:12} {state:12} {(h or {}).get('at', '')[:19]}  {(h or {}).get('detail') or ''}")
+    if resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[1] == "placeholder":
+        out("WARN: no contact set; some data hosts refuse agents without one: datafeeder contact set EMAIL")
+    pid = daemon.read_pid(instance)
+    out(f"daemon: running (pid {pid}, port {instance.port})" if pid else "daemon: not running (datafeeder start)")
+    return 0
+
+
+# ---- daemon control -------------------------------------------------------------------------------------------
+def _health(port) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/health", timeout=2) as r:
+            return r.status == 200
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def _start(instance, out):
+    pid = daemon.read_pid(instance)
+    if pid:
+        out(f"datafeeder already runs (pid {pid})")
+        return 1
+    instance.logs_dir.mkdir(parents=True, exist_ok=True)
+    argv = [sys.executable, "-m", "datafeeder", "--home", str(instance.home), "--instance", instance.name,
+            "--port", str(instance.port), "run"]
+    with open(instance.logfile, "ab") as log:
+        proc = subprocess.Popen(argv, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.time() + START_WAIT_S
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            out(f"error: datafeeder exited at start (code {proc.returncode}); see {instance.logfile}")
+            return 1
+        if _health(instance.port):
+            out(f"datafeeder up on 127.0.0.1:{instance.port} (pid {proc.pid})")
+            return 0
+        time.sleep(0.2)
+    out(f"error: datafeeder did not answer on port {instance.port} within {START_WAIT_S}s; see {instance.logfile}")
+    return 1
+
+
+def _stop(instance, out):
+    pid = daemon.read_pid(instance)
+    if pid is None:
+        out("datafeeder is not running")
+        return 0
+    os.kill(pid, 15)
+    deadline = time.time() + STOP_WAIT_S
+    while time.time() < deadline:
+        if not daemon.pid_alive(pid):
+            instance.pidfile.unlink(missing_ok=True)
+            out("datafeeder stopped")
+            return 0
+        time.sleep(0.2)
+    out(f"error: pid {pid} did not stop within {STOP_WAIT_S}s")
+    return 1
+
+
+# ---- mcp ------------------------------------------------------------------------------------------------------
+def _mcp(args, instance):
+    """The agent tool server on stdio. stdout belongs to the protocol, so messages go to stderr."""
+    from datafeeder import mcp_server
+    token_file = Path(args.token_file).expanduser() if args.token_file else instance.secrets_dir / "mcp.token"
+    url = args.api_url or f"http://127.0.0.1:{instance.port}"
+    try:
+        return mcp_server.run_stdio(url, token_file)
+    except ImportError:
+        print("error: the mcp package is not installed; run: pip install -e '.[mcp]'", file=sys.stderr)
+        return 1
+    except SystemExit as e:
+        print(f"error: {e}; create one with: datafeeder tokens create mcp --file {token_file}", file=sys.stderr)
+        return 1
+
+
+# ---- tokens ---------------------------------------------------------------------------------------------------
+def _tokens(args, instance, clock, out):
+    auth = AuthStore(instance.auth_db, clock)
+    try:
+        cmd = args.tokens_cmd
+        if cmd == "create":
+            if args.file:
+                path = Path(args.file).expanduser()
+                if path.exists():
+                    raise ValueError(f"{path} already exists; remove it first or rotate the token")
+                path.parent.mkdir(parents=True, exist_ok=True)
+            _, token = auth.create(args.name, args.scopes, args.ttl)
+            if args.file:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(token + "\n")
+                out(f"token {args.name} written to {path} (mode 600); it is not shown")
+            else:
+                out(token)
+                out("this is the only time the token is shown; give it to the reader as a Bearer token", )
+        elif cmd == "list":
+            now = clock.now()
+            for t in auth.list():
+                out(f"{t.name:20} {t.id} {t.status(now):8} scopes={','.join(t.scopes)} expires={t.expires_at:%Y-%m-%d} calls={t.call_count}")
+        elif cmd == "revoke":
+            out(f"revoked {auth.revoke(args.name)}")
+        elif cmd == "rotate":
+            _, token = auth.rotate(args.name, parse_ttl(args.grace) if args.grace else timedelta(0))
+            out(token)
+        else:
+            for r in auth.audit(failed_only=args.failed, limit=args.limit):
+                out(f"{r.at:%Y-%m-%d %H:%M:%S} {r.event:8} {'ok ' if r.ok else 'DENY'} {r.name or '-':16} {r.detail}")
+        return 0
+    finally:
+        auth.close()
+
+
+# ---- parser ---------------------------------------------------------------------------------------------------
+def build_parser():
+    p = argparse.ArgumentParser(prog="datafeeder", description="Market-prices feeder: collect, store and serve daily bars and quotes.")
+    p.add_argument("--home", help="data directory (default: DATAFEEDER_HOME or ~/.datafeeder)")
+    p.add_argument("--instance", help="data set name (default: DATAFEEDER_INSTANCE or 'default')")
+    p.add_argument("--port", type=int, help="API port (default: DATAFEEDER_PORT, else 8703; 8803 for instance 'live')")
+    fs = p.add_subparsers(dest="cmd")
+    fs.add_parser("run", help="run the daemon in the foreground (the default)")
+    fs.add_parser("start", help="start the daemon in the background")
+    fs.add_parser("stop", help="stop the background daemon")
+    s = fs.add_parser("providers", help="list, enable or disable price providers (none is enabled by default)")
+    ss = s.add_subparsers(dest="providers_cmd", required=True)
+    ss.add_parser("list", help="stored providers and the shipped examples")
+    en = ss.add_parser("enable", help="enable (and adopt, for an example) a provider; you give the interval")
+    en.add_argument("name")
+    en.add_argument("--interval", type=float, help="seconds between collections (required, no default)")
+    en.add_argument("--backfill-days", type=int, help="how far back the first run reaches (default: all the provider returns)")
+    ss.add_parser("disable", help="stop collecting from a provider").add_argument("name")
+    d = fs.add_parser("domains", help="the fetcher's domain allow-list")
+    ds = d.add_subparsers(dest="domains_cmd", required=True)
+    ds.add_parser("list")
+    ds.add_parser("allow").add_argument("host")
+    ds.add_parser("deny").add_argument("host")
+    w = fs.add_parser("watch", help="the symbols to collect")
+    ws = w.add_subparsers(dest="watch_cmd", required=True)
+    ws.add_parser("list")
+    ws.add_parser("add", help="collect these symbols").add_argument("symbols", nargs="+", metavar="SYMBOL")
+    ws.add_parser("rm", help="stop collecting these symbols (stored data stays)").add_argument("symbols", nargs="+", metavar="SYMBOL")
+    ct = fs.add_parser("contact", help="the address sent in the User-Agent")
+    cts = ct.add_subparsers(dest="contact_cmd", required=True)
+    cts.add_parser("show")
+    cts.add_parser("set").add_argument("email")
+    c = fs.add_parser("collect", help="fetch every enabled provider now")
+    co = c.add_subparsers(dest="collect_cmd", required=True).add_parser("once")
+    co.add_argument("symbols", nargs="*", metavar="SYMBOL", help="only these symbols (default: the watchlist)")
+    b = fs.add_parser("bars", help="stored daily bars, oldest first")
+    b.add_argument("symbol")
+    b.add_argument("--start", help="YYYY-MM-DD")
+    b.add_argument("--end", help="YYYY-MM-DD")
+    b.add_argument("--limit", type=int, help="the last N bars")
+    fs.add_parser("symbols", help="what is stored, per symbol")
+    fs.add_parser("quote", help="the last stored quote").add_argument("symbol")
+    fs.add_parser("status", help="bar counts, provider health, daemon state")
+    m = fs.add_parser("mcp", help="MCP tool server on stdio for agents (read-only, needs the [mcp] extra)")
+    m.add_argument("--token-file", default=None, help="file holding one API token (default: <home>/secrets/mcp.token)")
+    m.add_argument("--api-url", default=None, help="REST base URL (default: http://127.0.0.1:<instance port>)")
+    t = fs.add_parser("tokens", help="API tokens for the readers of the REST API")
+    ts = t.add_subparsers(dest="tokens_cmd", required=True)
+    tc = ts.add_parser("create", help="create a token (shown once)")
+    tc.add_argument("name")
+    tc.add_argument("--scopes", default="read", help="comma list; the only scope is read")
+    tc.add_argument("--ttl", help="for example 30d (default 30d, maximum 90d)")
+    tc.add_argument("--file", help="write the token to this new file (mode 600) instead of printing it")
+    ts.add_parser("list")
+    ts.add_parser("revoke").add_argument("name")
+    tr = ts.add_parser("rotate", help="new secret for an existing token")
+    tr.add_argument("name")
+    tr.add_argument("--grace", help="keep the old secret valid for this long, for example 1h (maximum 1d)")
+    ta = ts.add_parser("audit", help="the token audit log")
+    ta.add_argument("--failed", action="store_true")
+    ta.add_argument("--limit", type=int, default=50)
+    return p
+
+
+def main(argv=None, out=lambda text="": print(text, flush=True), *, clock=None, fetcher=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        instance = config.get_instance(args.instance, args.home, args.port)
+    except ConfigError as e:
+        out(f"error: {e}")
+        return 1
+    if args.cmd in (None, "run"):
+        return daemon.run_with_pidfile(instance, out)
+    return run(args, instance, out=out, clock=clock, fetcher=fetcher)

@@ -1,0 +1,178 @@
+"""Market store: `market.db` (SQLite, WAL), the feeder's own file.
+
+Daily bars and quote snapshots, per-provider health and the user's settings. The `bars` and `quotes` tables keep the
+layout the trading system's series store had (`series/market.db`), so an existing file opens as is and the plain
+SQLite file stays readable by any tool. Every write is idempotent (primary keys, INSERT OR REPLACE), so a collector
+run can repeat, and a vendor revision of the last bar simply replaces it. Times of settings and health are UTC ISO
+text. `ts` of a daily bar is the ISO date as the provider gave it.
+"""
+import json
+import re
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
+from datafeeder.clock import Clock, SystemClock
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS bars (
+    symbol TEXT NOT NULL, timeframe TEXT NOT NULL, ts TEXT NOT NULL,
+    open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL NOT NULL,
+    PRIMARY KEY (symbol, timeframe, ts)
+);
+CREATE TABLE IF NOT EXISTS quotes (
+    symbol TEXT NOT NULL, ts TEXT NOT NULL, source TEXT NOT NULL,
+    price REAL, bid REAL, ask REAL, volume REAL, prev_close REAL,
+    PRIMARY KEY (symbol, ts, source)
+);
+CREATE TABLE IF NOT EXISTS source_health (
+    source TEXT PRIMARY KEY, ok INTEGER NOT NULL, detail TEXT, at TEXT NOT NULL,
+    last_ok_at TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0
+);
+-- The user's choices (providers, intervals, domain allow-list, watchlist, contact) live in market.db, so the feeder
+-- runs without any other database; every change is a history row.
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL,
+    key TEXT NOT NULL, old_value TEXT, new_value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS quotes_symbol_ts ON quotes (symbol, ts);
+"""
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+DETAIL_MAX = 300
+BAR_FIELDS = ("ts", "open", "high", "low", "close", "volume")
+QUOTE_FIELDS = ("symbol", "ts", "source", "price", "bid", "ask", "volume", "prev_close")
+
+
+def fmt_time(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        raise ValueError("naive datetime: times must be timezone-aware")
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def clean_text(text, limit: int = DETAIL_MAX) -> str:
+    """Outside text as a plain one-line string: control characters and runs of spaces collapsed, length capped."""
+    return " ".join(_CTRL.sub(" ", text or "").split())[:limit]
+
+
+class MarketStore:
+    def __init__(self, path, clock: Clock | None = None):
+        self.clock = clock or SystemClock()
+        self._lock = threading.RLock()
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path), check_same_thread=False, timeout=15.0)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        with self._lock:
+            self.db.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    # bars ---------------------------------------------------------------------------------------------------
+    def append_bars(self, symbol: str, timeframe: str, bars: list[dict]) -> int:
+        """Insert bars; an existing (symbol, timeframe, ts) is replaced (a vendor may revise the last bar). Returns rows given."""
+        rows = [(symbol, timeframe, str(b["ts"]), float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"]),
+                 float(b["volume"])) for b in bars]
+        with self._lock, self.db:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO bars (symbol, timeframe, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)", rows)
+        return len(rows)
+
+    def read_bars(self, symbol: str, timeframe: str = "1d", start: str | None = None, end: str | None = None,
+                  limit: int | None = None) -> list[dict]:
+        """Bars oldest first with the full row (symbol and timeframe included). `start` and `end` are inclusive text
+        bounds on `ts`. With `limit`, the LAST `limit` bars of the range."""
+        sql = "SELECT * FROM bars WHERE symbol=? AND timeframe=? AND ts>=? AND ts<=?"
+        args = [symbol, timeframe, start or "", end or "￿"]
+        if limit is None:
+            sql += " ORDER BY ts"
+        else:
+            sql = f"SELECT * FROM ({sql} ORDER BY ts DESC LIMIT ?) ORDER BY ts"
+            args.append(int(limit))
+        with self._lock:
+            return [dict(r) for r in self.db.execute(sql, args).fetchall()]
+
+    def last_bar_ts(self, symbol: str, timeframe: str = "1d") -> str | None:
+        with self._lock:
+            row = self.db.execute("SELECT MAX(ts) AS ts FROM bars WHERE symbol=? AND timeframe=?", (symbol, timeframe)).fetchone()
+        return row["ts"]
+
+    # quotes -------------------------------------------------------------------------------------------------
+    def append_quote(self, symbol: str, q: dict) -> None:
+        with self._lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO quotes (symbol, ts, source, price, bid, ask, volume, prev_close)"
+                            " VALUES (?,?,?,?,?,?,?,?)", (symbol, q["ts"], q["source"], q.get("price"), q.get("bid"),
+                                                          q.get("ask"), q.get("volume"), q.get("prev_close")))
+
+    def last_quote(self, symbol: str) -> dict | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM quotes WHERE symbol=? ORDER BY ts DESC, source LIMIT 1", (symbol,)).fetchone()
+        return dict(row) if row else None
+
+    def summary(self) -> list[dict]:
+        """Per symbol: daily bars, first and last bar, last quote time (the old SeriesStore.summary() without news)."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT s.symbol, (SELECT COUNT(*) FROM bars b WHERE b.symbol=s.symbol AND b.timeframe='1d') AS bars,"
+                " (SELECT MIN(ts) FROM bars b WHERE b.symbol=s.symbol AND b.timeframe='1d') AS first_bar,"
+                " (SELECT MAX(ts) FROM bars b WHERE b.symbol=s.symbol AND b.timeframe='1d') AS last_bar,"
+                " (SELECT MAX(ts) FROM quotes q WHERE q.symbol=s.symbol) AS last_quote"
+                " FROM (SELECT symbol FROM bars UNION SELECT symbol FROM quotes) s ORDER BY s.symbol").fetchall()
+        return [dict(r) for r in rows]
+
+    # settings (the user's choices) --------------------------------------------------------------------------
+    def get_setting(self, key: str, default=None):
+        with self._lock:
+            r = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return json.loads(r["value"]) if r else default
+
+    def set_setting(self, key: str, value, *, actor: str, reason: str) -> bool:
+        """Store a setting (JSON); returns False and writes nothing when it equals the stored value. Every change is a
+        history row."""
+        if not actor or not reason:
+            raise ValueError("a setting change needs an actor and a reason")
+        new = json.dumps(value, sort_keys=True)
+        stamp = fmt_time(self.clock.now())
+        with self._lock:
+            r = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if r is not None and r["value"] == new:
+                return False
+            self.db.execute("INSERT INTO settings (key, value, updated_at) VALUES (?,?,?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                            (key, new, stamp))
+            self.db.execute("INSERT INTO settings_history (at, actor, reason, key, old_value, new_value) VALUES (?,?,?,?,?,?)",
+                            (stamp, actor, reason, key, r["value"] if r else None, new))
+            self.db.commit()
+            return True
+
+    # provider health ----------------------------------------------------------------------------------------
+    def record_source_health(self, source: str, ok: bool, detail: str, at: datetime) -> None:
+        stamp = fmt_time(at)
+        detail = clean_text(detail)
+        with self._lock:
+            prev = self.db.execute("SELECT consecutive_failures, last_ok_at FROM source_health WHERE source=?",
+                                   (source,)).fetchone()
+            fails = 0 if ok else (prev["consecutive_failures"] + 1 if prev else 1)
+            last_ok = stamp if ok else (prev["last_ok_at"] if prev else None)
+            self.db.execute(
+                "INSERT INTO source_health (source, ok, detail, at, last_ok_at, consecutive_failures) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(source) DO UPDATE SET ok=excluded.ok, detail=excluded.detail, at=excluded.at, "
+                "last_ok_at=excluded.last_ok_at, consecutive_failures=excluded.consecutive_failures",
+                (source, 1 if ok else 0, detail, stamp, last_ok, fails))
+            self.db.commit()
+
+    def source_health(self) -> list[dict]:
+        with self._lock:
+            return [{"source": r["source"], "ok": bool(r["ok"]), "detail": r["detail"], "at": r["at"],
+                     "last_ok_at": r["last_ok_at"], "consecutive_failures": r["consecutive_failures"]}
+                    for r in self.db.execute("SELECT * FROM source_health ORDER BY source")]

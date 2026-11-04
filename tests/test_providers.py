@@ -1,0 +1,181 @@
+"""Cboe parsing (fixtures from the trading system's tests), the adapter interface and the HTTP fetcher (no network)."""
+import json
+
+import httpx
+import pytest
+import respx
+
+from datafeeder import providers
+from datafeeder.errors import FeedError
+from datafeeder.fetch import HttpFetcher, Request, check_symbol, resolve_contact, user_agent, valid_contact
+from datafeeder.providers import CboeProvider, make_provider, parse_cboe_bars, parse_cboe_quote
+
+pytestmark = pytest.mark.unit
+
+CHART = {"data": [{"date": "2026-01-02", "open": 10, "high": 11, "low": 9, "close": 10.5, "volume": 100},
+                  {"date": "2026-01-05", "open": 10.5, "high": 12, "low": 10, "close": 11, "volume": 120},
+                  {"date": "bad", "open": "x"}]}
+QUOTE = {"timestamp": "2026-01-05 12:00:00", "data": {"current_price": 11.2, "bid": 11.1, "ask": 11.3, "volume": 5,
+                                                       "prev_day_close": 11, "last_trade_time": "2026-01-05T11:59:00"}}
+
+
+def test_cboe_bars_skip_malformed_rows_and_sort():
+    bars = parse_cboe_bars(CHART)
+    assert [b["ts"] for b in bars] == ["2026-01-02", "2026-01-05"]            # the malformed row is skipped
+    assert bars[0] == {"ts": "2026-01-02", "open": 10.0, "high": 11.0, "low": 9.0, "close": 10.5, "volume": 100.0}
+    shuffled = {"data": list(reversed(CHART["data"]))}
+    assert [b["ts"] for b in parse_cboe_bars(shuffled)] == ["2026-01-02", "2026-01-05"]
+
+
+def test_cboe_since_is_inclusive_so_the_last_bar_is_refetched():
+    assert [b["ts"] for b in parse_cboe_bars(CHART, since="2026-01-02")] == ["2026-01-02", "2026-01-05"]
+    assert [b["ts"] for b in parse_cboe_bars(CHART, since="2026-01-03")] == ["2026-01-05"]
+    assert parse_cboe_bars(CHART, since="2027-01-01") == []
+
+
+def test_cboe_bars_tolerate_junk_payloads():
+    assert parse_cboe_bars({}) == [] and parse_cboe_bars({"data": None}) == []
+    assert parse_cboe_bars({"data": ["x", 3, None, {"date": "2026-01-02"}]}) == []
+    assert parse_cboe_bars({"data": [{"date": "2026-01-02", "open": 1, "high": 1, "low": 1, "close": 1}]})[0]["volume"] == 0.0
+
+
+def test_cboe_quote():
+    q = parse_cboe_quote(QUOTE)
+    assert q == {"ts": "2026-01-05T11:59:00", "source": "cboe", "price": 11.2, "bid": 11.1, "ask": 11.3, "volume": 5.0,
+                 "prev_close": 11.0}
+    assert parse_cboe_quote({"timestamp": "T", "data": {"current_price": 3}})["ts"] == "T"      # falls back to the payload time
+    for bad in ({"data": {}}, {}, {"data": {"current_price": 0}}, {"data": {"current_price": -1}},
+                {"data": {"current_price": "11"}}, {"data": {"current_price": True}}):
+        with pytest.raises(FeedError):
+            parse_cboe_quote(bad)
+    assert parse_cboe_quote({"data": {"current_price": 3, "bid": "n/a"}})["bid"] is None
+
+
+def test_adapter_builds_requests_with_validated_symbols_and_parses_text():
+    p = CboeProvider()
+    assert p.bars_request("nvda").url == "https://cdn-api.cboe.com/api/global/delayed_quotes/charts/historical/NVDA.json"
+    assert p.quote_request(" brk-b ").url.endswith("/quotes/BRK-B.json")
+    for bad in ("", "../x", "AAPL/../../y", "A B", "A" * 11):
+        with pytest.raises(FeedError):
+            p.bars_request(bad)
+        with pytest.raises(FeedError):
+            p.quote_request(bad)
+    with pytest.raises(FeedError, match="1h"):
+        p.bars_request("NVDA", "1h")
+    assert len(p.parse_bars(json.dumps(CHART))) == 2 and p.parse_quote(json.dumps(QUOTE))["price"] == 11.2
+    for junk in ("<html>", "[1,2]", ""):
+        with pytest.raises(FeedError):
+            p.parse_bars(junk)
+        with pytest.raises(FeedError):
+            p.parse_quote(junk)
+
+
+def test_registry_and_examples_are_labelled_and_none_is_enabled():
+    assert set(providers.ADAPTERS) == {"cboe"}
+    assert all("enabled" not in e and "interval_s" not in e for e in providers.EXAMPLE_PROVIDERS)   # no default interval
+    assert "example, not a recommendation" == providers.EXAMPLE_LABEL
+    assert providers.EXAMPLE_ALLOWED_DOMAINS == ("cdn-api.cboe.com",)
+    assert providers.quality_of("cboe") == "delayed" and providers.quality_of("ibkr") == "n/a"
+    with pytest.raises(FeedError, match="unknown provider adapter"):
+        make_provider("nope")
+
+
+def test_the_interface_admits_another_provider():
+    class Fake:
+        name, quality, timeframes = "fake", "realtime", ("1d",)
+
+        def bars_request(self, symbol, timeframe="1d"): return Request("https://x.test/b")
+        def parse_bars(self, text, since=None): return []
+        def quote_request(self, symbol): return Request("https://x.test/q")
+        def parse_quote(self, text): return {"ts": "t", "source": "fake", "price": 1.0}
+    providers.ADAPTERS["fake"] = Fake
+    try:
+        assert providers.make_provider("fake").quality == "realtime" and providers.quality_of("fake") == "realtime"
+    finally:
+        del providers.ADAPTERS["fake"]
+
+
+def test_symbol_and_contact_rules(monkeypatch):
+    assert check_symbol(" brk-b ") == "BRK-B"
+    assert valid_contact("me@mail.test") and not valid_contact("noreply@example.com") and not valid_contact("x")
+    assert resolve_contact("me@mail.test") == ("me@mail.test", "stored")
+    assert resolve_contact("")[1] == "placeholder"
+    monkeypatch.setenv("DATAFEEDER_CONTACT", "env@mail.test")
+    assert resolve_contact("me@mail.test") == ("env@mail.test", "env")
+    assert "env@mail.test" in user_agent("me@mail.test")
+
+
+# ---- the fetcher -----------------------------------------------------------------------------------------------------
+def fetcher(allowed=("x.test",), **kw):
+    sleeps = []
+    return HttpFetcher(allowed, client=httpx.Client(), sleep=sleeps.append, **kw), sleeps
+
+
+def test_domain_allow_list_blocks_before_any_request():
+    f, _ = fetcher(allowed=())
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(url__regex=r".*").respond(text="x")
+        with pytest.raises(FeedError, match="domain not allowed: cdn-api.cboe.com"):
+            f.fetch(Request("https://cdn-api.cboe.com/api/global/delayed_quotes/quotes/NVDA.json"))
+        assert not route.called
+    f, _ = fetcher(allowed=["CDN-API.cboe.com"])                     # case-insensitive
+    with respx.mock() as router:
+        router.get("https://cdn-api.cboe.com/a").respond(text="ok")
+        assert f.fetch(Request("https://cdn-api.cboe.com/a")).text == "ok"
+        with pytest.raises(FeedError, match="not allowed"):
+            f.fetch(Request("https://evil.cdn-api.cboe.com/a"))      # a subdomain is another host
+        with pytest.raises(FeedError, match="not allowed"):
+            f.fetch(Request("https://cdn-api.cboe.com.evil.test/a"))
+
+
+@respx.mock
+def test_redirects_are_not_followed_and_name_the_target_host():
+    respx.get("https://x.test/a").respond(302, headers={"Location": "https://evil.test/b"})
+    f, _ = fetcher()
+    with pytest.raises(FeedError, match=r"HTTP 302 \(redirects to host evil.test; not followed\)"):
+        f.fetch(Request("https://x.test/a"))
+
+
+@respx.mock
+def test_transient_errors_retry_with_backoff_then_succeed_or_give_up():
+    route = respx.get("https://x.test/a").mock(side_effect=[
+        httpx.Response(503), httpx.Response(429, headers={"Retry-After": "3"}), httpx.Response(200, text="ok")])
+    f, sleeps = fetcher()
+    assert f.fetch(Request("https://x.test/a")).text == "ok" and route.call_count == 3
+    assert sleeps == [1.0, 3.0]                                  # backoff, then Retry-After honoured
+    route.mock(return_value=httpx.Response(503))
+    route.reset()
+    with pytest.raises(FeedError, match="HTTP 503"):
+        f.fetch(Request("https://x.test/a"))
+    assert route.call_count == 4                                 # 1 try + 3 retries, bounded
+    route.mock(return_value=httpx.Response(403))
+    route.reset()
+    with pytest.raises(FeedError, match="HTTP 403"):
+        f.fetch(Request("https://x.test/a"))
+    assert route.call_count == 1                                 # not transient: no retry
+
+
+@respx.mock
+def test_retry_after_is_capped_and_timeouts_are_retried():
+    respx.get("https://x.test/a").mock(side_effect=[httpx.Response(503, headers={"Retry-After": "9999"}), httpx.ReadTimeout("slow"),
+                                                     httpx.Response(200, text="ok")])
+    f, sleeps = fetcher()
+    assert f.fetch(Request("https://x.test/a")).text == "ok"
+    assert sleeps == [30.0, 2.0]
+
+
+@respx.mock
+def test_size_cap_and_network_errors_hide_the_query_string():
+    respx.get("https://x.test/big").respond(content=b"x" * 5_000_001)
+    f, _ = fetcher()
+    with pytest.raises(FeedError, match="too large"):
+        f.fetch(Request("https://x.test/big"))
+    respx.get("https://x.test/err").mock(side_effect=httpx.ConnectError("boom key=SECRET"))
+    with pytest.raises(FeedError) as e:
+        f.fetch(Request("https://x.test/err", params={"apikey": "SECRET"}))
+    assert "SECRET" not in str(e.value)
+
+
+def test_user_agent_carries_the_contact(monkeypatch):
+    f = HttpFetcher(["x.test"], contact="me@mail.test")
+    assert "me@mail.test" in f.client.headers["User-Agent"] and f.client.follow_redirects is False

@@ -1,0 +1,411 @@
+"""datafeeder REST API v1 (docs/datafeeder.md, docs/datafeeder_api.md): read-only market prices, served from `market.db`.
+
+`FeederApp(ctx).handle(method, path, headers, body, client)` is the whole API as a function (testable without a socket);
+`make_server(ctx)` puts it behind a stdlib HTTP server. Rules that no route can bypass:
+  * there is NO write route: every route is GET, anything else is 405 (handlers only call store readers);
+  * a route's scope (`read`) is checked before its handler runs, through `AuthStore.verify`;
+  * every refusal is `{code, reason, rule}` (same shape as NewsFeeder's); every response carries `as_of`, `provider`
+    (always "datafeeder") and `quality` ("delayed" for data from a delayed provider, else "n/a"); every authenticated
+    call is audited (token id, endpoint, status);
+  * failed-token attempts are throttled per address, calls per token; no exception text reaches a client;
+  * unknown query parameters are refused; a bind beyond loopback is refused without TLS.
+The store, the clock and the auth database are injected.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import ssl
+import threading
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from datafeeder.auth import AuthStore
+from datafeeder.clock import Clock
+from datafeeder.errors import AuthError, ConfigError
+from datafeeder.fetch import SYMBOL_RE
+from datafeeder.providers import ADAPTERS, quality_of
+
+API_PREFIX = "/v1"
+PROVIDER = "datafeeder"
+SCOPE = "read"
+MAX_BODY = 4 * 1024                # no route takes a body; anything bigger is refused unread
+REQUEST_TIMEOUT = 10
+RATE_PER_MINUTE = 120              # per token
+FAILURES_PER_MINUTE = 10           # failed token attempts per client address before it is blocked for the window
+TIMEFRAMES = ("1d",)
+MAX_LIMIT = 5000
+MAX_BATCH_SYMBOLS = 100
+MAX_BATCH_BARS = 200_000           # rows in one batch answer; over it the caller must narrow with start/limit
+BAR_PARAMS = {"timeframe", "start", "end", "limit"}
+BAR_FIELDS = ("ts", "open", "high", "low", "close", "volume")
+QUOTE_FIELDS = ("symbol", "ts", "source", "price", "bid", "ask", "volume", "prev_close")
+SYMBOL_ROW_FIELDS = ("symbol", "bars", "first_bar", "last_bar", "last_quote")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+RULE = "datafeeder request validation"
+
+
+class ApiError(Exception):
+    """An answer the API gives instead of a result: HTTP status plus the structured refusal."""
+
+    def __init__(self, status: int, code: str, reason: str, rule: str, extra: dict | None = None):
+        super().__init__(reason)
+        self.status, self.code, self.reason, self.rule, self.extra = status, code, reason, rule, extra or {}
+
+    def body(self) -> dict:
+        return {"code": self.code, "reason": self.reason, "rule": self.rule, **self.extra}
+
+
+def _fail(status, code, reason, rule, **extra):
+    raise ApiError(status, code, reason, rule, extra)
+
+
+@dataclass
+class Response:
+    status: int
+    body: dict | None = None
+    headers: dict = field(default_factory=dict)
+
+
+class _Window:
+    """Counts events per key inside a sliding window, on the injected clock."""
+
+    def __init__(self, clock: Clock, seconds: int = 60):
+        self.clock, self.seconds = clock, seconds
+        self._hits: dict = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def _trim(self, key):
+        edge = self.clock.now() - timedelta(seconds=self.seconds)
+        hits = self._hits[key]
+        while hits and hits[0] <= edge:
+            hits.popleft()
+        return hits
+
+    def count(self, key) -> int:
+        with self._lock:
+            return len(self._trim(key))
+
+    def add(self, key) -> int:
+        with self._lock:
+            hits = self._trim(key)
+            hits.append(self.clock.now())
+            return len(hits)
+
+
+@dataclass
+class FeederContext:
+    """What the API needs, injected: a MarketStore (opened by the daemon), the auth database, the clock."""
+    store: object
+    auth_db: object
+    clock: Clock
+    rate_per_minute: int = RATE_PER_MINUTE
+    failures_per_minute: int = FAILURES_PER_MINUTE
+
+
+@dataclass(frozen=True)
+class Route:
+    method: str
+    template: str
+    handler: str
+    scope: str | None            # None = public
+    pattern: re.Pattern = field(default=None, compare=False, repr=False)
+
+    def describe(self) -> dict:
+        return {"method": self.method, "path": self.template, "scope": self.scope}
+
+
+def _route(method, template, handler, scope) -> Route:
+    regex = re.sub(r"\{(\w+)\}", lambda m: f"(?P<{m.group(1)}>[^/]+)", template)
+    return Route(method, template, handler, scope, re.compile(f"^{regex}$"))
+
+
+P = API_PREFIX
+ROUTES = (        # all GET: the API has no write route
+    _route("GET", f"{P}/health", "health", None),
+    _route("GET", f"{P}/symbols", "symbols", SCOPE),
+    _route("GET", f"{P}/bars", "many_bars", SCOPE),
+    _route("GET", f"{P}/bars/{{symbol}}", "bars", SCOPE),
+    _route("GET", f"{P}/quotes/{{symbol}}", "quote", SCOPE),
+)
+
+
+def _unknown(query, allowed):
+    extra = sorted(set(query) - set(allowed))
+    if extra:
+        _fail(422, "unknown_parameter", f"unknown parameter: {', '.join(extra)}", RULE)
+
+
+def _symbol(value: str) -> str:
+    symbol = value.strip().upper()
+    if not SYMBOL_RE.match(symbol):
+        _fail(422, "invalid_field", "symbol must be 1-10 characters: a letter, then letters, digits, '.' or '-'", RULE)
+    return symbol
+
+
+def _day(query, name):
+    raw = query.get(name)
+    if raw is None:
+        return None
+    try:
+        if not DATE_RE.match(raw):
+            raise ValueError
+        date.fromisoformat(raw)
+    except ValueError:
+        _fail(422, "invalid_field", f"{name} must be a date as YYYY-MM-DD", RULE)
+    return raw
+
+
+def _bar_args(query) -> dict:
+    """Validated timeframe/start/end/limit of the two bars routes."""
+    timeframe = query.get("timeframe", "1d")
+    if timeframe not in TIMEFRAMES:
+        _fail(422, "invalid_field", f"timeframe must be one of {', '.join(TIMEFRAMES)}", RULE)
+    start, end = _day(query, "start"), _day(query, "end")
+    if start and end and start > end:
+        _fail(422, "invalid_field", "start is after end", RULE)
+    limit = None
+    if "limit" in query:
+        raw = query["limit"]
+        if not raw.isdigit() or not 1 <= int(raw) <= MAX_LIMIT:
+            _fail(422, "invalid_field", f"limit must be a whole number from 1 to {MAX_LIMIT}", RULE)
+        limit = int(raw)
+    return {"timeframe": timeframe, "start": start, "end": end, "limit": limit}
+
+
+def _bar(row) -> dict:
+    return {k: row[k] for k in BAR_FIELDS}
+
+
+class FeederApp:
+    def __init__(self, ctx: FeederContext):
+        self.ctx = ctx
+        self._rate = _Window(ctx.clock)
+        self._failures = _Window(ctx.clock)
+
+    @staticmethod
+    def route_table() -> list[dict]:
+        return [r.describe() for r in ROUTES]
+
+    # ---- entry point ------------------------------------------------------------------------------
+    def handle(self, method: str, raw_path: str, headers: dict, body: bytes = b"", client: str = "-") -> Response:
+        headers = {k.lower(): v for k, v in headers.items()}
+        url = urlparse(raw_path)
+        query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
+        try:
+            route, params = self._match(method, url.path)
+            if len(body) > MAX_BODY:
+                _fail(413, "body_too_large", f"bodies are limited to {MAX_BODY} bytes", "datafeeder size limits")
+            response = self._run(route, params, query, headers, client)
+        except ApiError as e:
+            response = Response(e.status, e.body())
+            if e.status == 405:
+                response.headers["Allow"] = response.body.pop("allow")
+        except Exception:  # noqa: BLE001 - deliberately generic: no exception text, path or SQL reaches a client
+            response = Response(500, {"code": "internal_error", "reason": "internal error", "rule": "-"})
+        return self._decorate(response)
+
+    def _decorate(self, response: Response) -> Response:
+        if response.body is not None:
+            response.body = {"as_of": self.ctx.clock.now().isoformat(), "provider": PROVIDER, "quality": "n/a",
+                             **response.body}
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    def _match(self, method, path):
+        allowed = []
+        for route in ROUTES:
+            m = route.pattern.match(path)
+            if m:
+                if route.method == method:
+                    return route, m.groupdict()
+                allowed.append(route.method)
+        if allowed:
+            _fail(405, "method_not_allowed", f"{method} is not allowed here (the datafeeder API is read-only)",
+                  "datafeeder routes", allow=", ".join(allowed))
+        _fail(404, "not_found", "no such route", "datafeeder routes")
+
+    # ---- authentication, rate limit, audit ----------------------------------------------------------
+    def _run(self, route, params, query, headers, client) -> Response:
+        if route.scope is None:
+            return self._call(route, params, query)
+        token = self._bearer(headers)
+        if self._failures.count(client) >= self.ctx.failures_per_minute:
+            _fail(429, "too_many_failures", "too many failed attempts from this address; wait a minute",
+                  "datafeeder tokens")
+        if token is None:
+            self._failures.add(client)
+            _fail(401, "unauthenticated", "a bearer token is required", "datafeeder tokens")
+        store = AuthStore(self.ctx.auth_db, self.ctx.clock)
+        try:
+            info = self._verify(store, token, route, client)
+            status = 500
+            try:
+                if self._rate.add(info.id) > self.ctx.rate_per_minute:
+                    _fail(429, "rate_limited", "too many requests for this token; wait a minute", "datafeeder rate limits")
+                response = self._call(route, params, query)
+                status = response.status
+                return response
+            except ApiError as e:
+                status = e.status
+                raise
+            finally:
+                store.audit_call(info, f"{route.method} {route.template}", status)
+        finally:
+            store.close()
+
+    @staticmethod
+    def _bearer(headers):
+        scheme, _, value = headers.get("authorization", "").partition(" ")
+        return value.strip() if scheme.lower() == "bearer" and value.strip() else None
+
+    def _verify(self, store, token, route, client):
+        try:
+            return store.verify(token, required_scope=route.scope)
+        except AuthError as e:
+            message = str(e)
+            if message.startswith("missing scope"):
+                store.audit_denied(e, f"{route.method} {route.template}", 403)
+                _fail(403, "forbidden", message, "datafeeder tokens")
+            if message in ("token revoked", "token expired"):
+                _fail(401, "unauthenticated", message, "datafeeder tokens")
+            self._failures.add(client)
+            _fail(401, "unauthenticated", message, "datafeeder tokens")
+
+    def _call(self, route, params, query) -> Response:
+        result = getattr(self, f"_h_{route.handler}")(params, query)
+        return result if isinstance(result, Response) else Response(200, result)
+
+    # ---- handlers ---------------------------------------------------------------------------------
+    def _quality(self, source=None) -> str:
+        """"delayed" when the data comes from a delayed provider. A quote knows its source; bars do not store one, so
+        they take the quality of the providers that have run (any delayed one makes the answer "delayed")."""
+        if source is not None:
+            return quality_of(source)
+        names = {r["source"] for r in self.ctx.store.source_health()}
+        qualities = {quality_of(n) for n in names if n in ADAPTERS}
+        return "delayed" if "delayed" in qualities else "n/a"
+
+    def _h_health(self, params, query):
+        """Public liveness: no symbol, no provider name, no error text."""
+        rows = self.ctx.store.source_health()
+        failing = sum(1 for r in rows if not r.get("ok", True))
+        return {"status": "ready", "providers": len(rows), "failing": failing}
+
+    def _h_symbols(self, params, query):
+        _unknown(query, set())
+        rows = [{k: r.get(k) for k in SYMBOL_ROW_FIELDS} for r in self.ctx.store.summary()]
+        return {"symbols": rows, "quality": self._quality()}
+
+    def _h_bars(self, params, query):
+        _unknown(query, BAR_PARAMS)
+        symbol = _symbol(params["symbol"])
+        a = _bar_args(query)
+        rows = self.ctx.store.read_bars(symbol, a["timeframe"], a["start"], a["end"], a["limit"])
+        return {"symbol": symbol, "timeframe": a["timeframe"], "bars": [_bar(r) for r in rows],
+                "quality": self._quality()}
+
+    def _h_many_bars(self, params, query):
+        _unknown(query, BAR_PARAMS | {"symbols"})
+        raw = query.get("symbols", "")
+        parts = [p for p in raw.split(",")]
+        if not raw.strip() or any(not p.strip() for p in parts):
+            _fail(422, "invalid_field", "symbols must be a comma-separated list of symbols (no empty entries)", RULE)
+        symbols = list(dict.fromkeys(_symbol(p) for p in parts))
+        if len(symbols) > MAX_BATCH_SYMBOLS:
+            _fail(422, "invalid_field", f"at most {MAX_BATCH_SYMBOLS} symbols per request", RULE)
+        a = _bar_args(query)
+        out, total = {}, 0
+        for sym in symbols:
+            out[sym] = [_bar(r) for r in self.ctx.store.read_bars(sym, a["timeframe"], a["start"], a["end"], a["limit"])]
+            total += len(out[sym])
+            if total > MAX_BATCH_BARS:
+                _fail(422, "invalid_field", f"the answer would exceed {MAX_BATCH_BARS} bars; narrow it with start, end or limit", RULE)
+        return {"timeframe": a["timeframe"], "bars": out, "quality": self._quality()}
+
+    def _h_quote(self, params, query):
+        _unknown(query, set())
+        symbol = _symbol(params["symbol"])
+        q = self.ctx.store.last_quote(symbol)
+        if q is None:
+            _fail(404, "not_found", "no stored quote for this symbol", "datafeeder resources")
+        return {"quote": {k: q.get(k) for k in QUOTE_FIELDS}, "quality": quality_of(q.get("source"))}
+
+
+
+# ---- HTTP server ---------------------------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    server_version = "datafeeder"
+    timeout = REQUEST_TIMEOUT
+
+    def log_message(self, fmt, *args):  # headers (and tokens) must never reach a log
+        pass
+
+    def _send(self, status, body, headers=None):
+        data = json.dumps(body, default=str).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+        except Exception:  # noqa: BLE001
+            try:
+                self._send(500, {"code": "internal_error", "reason": "internal error", "rule": "-"})
+            except OSError:
+                pass
+            self.close_connection = True
+
+    def _dispatch(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        if length < 0:
+            return self._send(400, {"code": "bad_request", "reason": "bad Content-Length", "rule": "datafeeder size limits"})
+        if length > MAX_BODY:
+            return self._send(413, {"code": "body_too_large", "reason": f"bodies are limited to {MAX_BODY} bytes",
+                                    "rule": "datafeeder size limits"})
+        body = self.rfile.read(length) if length else b""
+        response = self.server.app.handle(self.command, self.path, dict(self.headers), body, self.client_address[0])
+        self._send(response.status, response.body, response.headers)
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _dispatch
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class _Server(ThreadingHTTPServer):
+    request_queue_size = 64
+
+
+def make_server(ctx: FeederContext, host: str = "127.0.0.1", port: int = 0,
+                tls: ssl.SSLContext | None = None) -> ThreadingHTTPServer:
+    """Create (not start) the API server. Beyond loopback it refuses to start without TLS."""
+    if not _is_loopback(host) and tls is None:
+        raise ConfigError(f"refusing to bind {host}: the datafeeder API is plain HTTP on loopback only; give a TLS context "
+                          "or put it behind a private tunnel")
+    server = _Server((host, port), Handler)
+    server.daemon_threads = True
+    server.app = FeederApp(ctx)
+    if tls is not None:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    return server

@@ -1,0 +1,222 @@
+"""The `datafeeder` command line, with a fake fetcher (no network)."""
+import inspect
+import json
+import sqlite3
+
+import pytest
+
+from datafeeder import cli as df_cli, settings
+from datafeeder.clock import FakeClock
+from datafeeder.config import get_instance
+from datafeeder.errors import FeedError
+from datafeeder.fetch import Response
+from datafeeder.store import MarketStore
+
+pytestmark = pytest.mark.unit
+
+
+def chart(*rows):
+    return {"data": [{"date": d, "open": c - 1, "high": c + 1, "low": c - 2, "close": c, "volume": 100} for d, c in rows]}
+
+
+QUOTE = {"timestamp": "2026-01-05 12:00:00", "data": {"current_price": 11.2, "bid": 11.1, "ask": 11.3, "volume": 5,
+                                                       "prev_day_close": 11, "last_trade_time": "2026-01-05T11:59:00"}}
+
+
+class FakeFetcher:
+    def __init__(self, fail_for=(), rows=(("2026-01-02", 10), ("2026-01-05", 11))):
+        self.fail_for, self.rows, self.calls = fail_for, rows, []
+
+    def fetch(self, req):
+        self.calls.append(req.url)
+        if any(f in req.url for f in self.fail_for):
+            raise FeedError(f"{req.url}: HTTP 404")
+        return Response(200, json.dumps(QUOTE if "/quotes/" in req.url else chart(*self.rows)), {})
+
+
+@pytest.fixture
+def inst(temp_home):
+    return get_instance("paper", temp_home)
+
+
+def cli(inst, *argv, fetcher=None):
+    lines = []
+    code = df_cli.run(df_cli.build_parser().parse_args(list(argv)), inst, out=lambda t="": lines.append(str(t)),
+                      clock=FakeClock(), fetcher=fetcher)
+    return code, "\n".join(lines)
+
+
+def stored(inst, getter=settings.stored_providers):
+    store = MarketStore(inst.market_db, FakeClock())
+    try:
+        return getter(store)
+    finally:
+        store.close()
+
+
+def test_nothing_is_enabled_by_default_and_examples_are_labelled(inst):
+    code, text = cli(inst, "providers", "list")
+    assert code == 0 and "example, not a recommendation" in text and "cboe" in text and "cdn-api.cboe.com" in text
+    assert "enabled " not in text.replace("not adopted", "")
+    assert stored(inst) == [] and stored(inst, settings.stored_domains) == [] and stored(inst, settings.stored_watch) == []
+    assert cli(inst, "collect", "once")[0] == 2                                    # no provider enabled: refuses
+
+
+def test_enable_needs_an_interval_the_user_chooses(inst):
+    code, text = cli(inst, "providers", "enable", "cboe")
+    assert code == 2 and "no default" in text and stored(inst) == []
+    assert cli(inst, "providers", "enable", "cboe", "--interval", "0")[0] == 2
+    assert cli(inst, "providers", "enable", "cboe", "--interval", "60", "--backfill-days", "0")[0] == 2
+    assert cli(inst, "providers", "enable", "nope", "--interval", "60")[0] == 2
+    code, text = cli(inst, "providers", "enable", "cboe", "--interval", "120")
+    assert code == 0 and "domains list" in text and "everything the provider returns" in text
+    row = stored(inst)[0]
+    assert row == {"name": "cboe", "adapter": "cboe", "enabled": True, "interval_s": 120.0, "backfill_days": None}
+    assert cli(inst, "providers", "enable", "cboe", "--interval", "300", "--backfill-days", "90")[0] == 0
+    row = stored(inst)[0]
+    assert row["interval_s"] == 300.0 and row["backfill_days"] == 90
+    assert "cboe" in cli(inst, "providers", "list")[1].split("not adopted")[0]
+    assert "90d" in cli(inst, "providers", "list")[1]
+    assert cli(inst, "providers", "enable", "cboe", "--interval", "300")[0] == 0
+    assert stored(inst)[0]["backfill_days"] == 90                                    # re-enabling keeps the stored window
+    assert cli(inst, "providers", "disable", "cboe")[0] == 0 and stored(inst)[0]["enabled"] is False
+    assert cli(inst, "providers", "disable", "ghost")[0] == 2
+
+
+def test_domains_allow_deny(inst):
+    assert cli(inst, "domains", "allow", "cdn-api.cboe.com")[0] == 0
+    assert "cdn-api.cboe.com" in cli(inst, "domains", "list")[1].splitlines()[0]
+    assert "no change" in cli(inst, "domains", "allow", "CDN-API.cboe.com")[1]
+    for bad in ("http://bad/x", "a b", "x:80", ""):
+        assert cli(inst, "domains", "allow", bad)[0] == 2
+    cli(inst, "domains", "deny", "cdn-api.cboe.com")
+    assert "allowed (0)" in cli(inst, "domains", "list")[1]
+
+
+def test_watch_add_rm_list(inst):
+    assert "no watched symbols" in cli(inst, "watch", "list")[1]
+    assert cli(inst, "watch", "add", "nvda", "SOXX", "brk-b")[0] == 0
+    assert stored(inst, settings.stored_watch) == ["BRK-B", "NVDA", "SOXX"]
+    assert cli(inst, "watch", "list")[1].splitlines() == ["BRK-B", "NVDA", "SOXX"]
+    assert "no change" in cli(inst, "watch", "add", "NVDA")[1]
+    assert cli(inst, "watch", "add", "GOOD", "bad symbol")[0] == 2
+    assert "GOOD" not in stored(inst, settings.stored_watch)                          # nothing half applied
+    assert cli(inst, "watch", "rm", "NVDA", "SOXX")[0] == 0 and stored(inst, settings.stored_watch) == ["BRK-B"]
+    assert cli(inst, "watch", "rm", "NVDA")[0] == 2 and cli(inst, "watch", "rm", "../x")[0] == 2
+
+
+def test_contact_set_show(inst):
+    assert "placeholder" in cli(inst, "contact", "show")[1]
+    assert cli(inst, "contact", "set", "noreply@example.com")[0] == 2
+    assert cli(inst, "contact", "set", "me@mail.test")[0] == 0
+    assert "me@mail.test (stored)" in cli(inst, "contact", "show")[1]
+
+
+def test_collect_once_bars_symbols_quote_and_status(inst):
+    cli(inst, "providers", "enable", "cboe", "--interval", "60")
+    assert cli(inst, "collect", "once", fetcher=FakeFetcher())[0] == 2               # nothing watched
+    cli(inst, "watch", "add", "AAA")
+    fetcher = FakeFetcher()
+    code, text = cli(inst, "collect", "once", fetcher=fetcher)
+    assert code == 0 and "2 new bars" in text and "1 quotes" in text and len(fetcher.calls) == 2
+    code, text = cli(inst, "collect", "once", fetcher=fetcher)
+    assert "0 new bars, 0 revised" in text                                           # idempotent
+    code, text = cli(inst, "bars", "AAA")
+    assert code == 0 and text.splitlines()[0].startswith("2026-01-02") and len(text.splitlines()) == 2
+    assert cli(inst, "bars", "AAA", "--limit", "1")[1].startswith("2026-01-05")
+    assert cli(inst, "bars", "AAA", "--start", "2026-01-05")[1].count("\n") == 0
+    assert "no stored bars" in cli(inst, "bars", "ZZZ")[1] and cli(inst, "bars", "bad sym")[0] == 2
+    code, text = cli(inst, "symbols")
+    assert "AAA" in text and "2 bars" in text and "2026-01-02" in text and "2026-01-05T11:59:00" in text
+    code, text = cli(inst, "quote", "aaa")
+    assert code == 0 and "11.2" in text and "cboe" in text
+    assert cli(inst, "quote", "ZZZ")[0] == 1
+    status = cli(inst, "status")[1]
+    assert "2 daily bars in 1 symbols" in status and "enabled providers: cboe" in status and "ok" in status
+    assert "no contact set" in status and "daemon: not running" in status
+
+
+def test_collect_once_with_explicit_symbols_ignores_the_watchlist(inst):
+    cli(inst, "providers", "enable", "cboe", "--interval", "60")
+    f = FakeFetcher()
+    assert cli(inst, "collect", "once", "ZZZ", "yyy", fetcher=f)[0] == 0
+    assert sorted(set(u.rsplit("/", 1)[1] for u in f.calls)) == ["YYY.json", "ZZZ.json"]
+    assert cli(inst, "collect", "once", "bad symbol", fetcher=f)[0] == 2
+
+
+def test_one_failing_symbol_does_not_fail_the_run_but_all_failing_does(inst):
+    cli(inst, "providers", "enable", "cboe", "--interval", "60")
+    cli(inst, "watch", "add", "AAA", "BBB")
+    code, text = cli(inst, "collect", "once", fetcher=FakeFetcher(fail_for=("BBB",)))
+    assert code == 0 and "error" in text and "BBB" in text
+    assert "FAILING" in cli(inst, "status")[1]
+    assert cli(inst, "collect", "once", fetcher=FakeFetcher(fail_for=("AAA", "BBB")))[0] == 1
+
+
+def test_the_domain_allow_list_refuses_by_default(inst):
+    """Without a fake fetcher the real HttpFetcher runs: with no allowed domain it refuses before any request."""
+    cli(inst, "providers", "enable", "cboe", "--interval", "60")
+    code, text = cli(inst, "collect", "once", "AAA")
+    assert code == 1 and "domain not allowed: cdn-api.cboe.com" in text
+
+
+def test_main_needs_no_init_and_dispatches(temp_home, capsys):
+    assert df_cli.main(["--instance", "paper", "providers", "list"]) == 0
+    assert "not adopted yet" in capsys.readouterr().out
+    assert df_cli.main(["--instance", "paper", "status"]) == 0
+    assert (temp_home / "instances" / "paper" / "market.db").exists()
+    assert df_cli.main(["--instance", "BAD NAME", "status"]) == 1
+
+
+def test_home_flag_with_a_trading_style_home(tmp_path, capsys):
+    home = tmp_path / ".trading"
+    assert df_cli.main(["--home", str(home), "--instance", "paper", "watch", "add", "NVDA"]) == 0
+    db = home / "instances" / "paper" / "market.db"
+    assert db.exists()
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT value FROM settings WHERE key='watchlist'").fetchone()[0] == '["NVDA"]'
+    con.close()
+
+
+def test_cli_places_no_orders():
+    assert "place_order" not in inspect.getsource(df_cli)
+
+
+def test_tokens_create_list_rotate_revoke_audit(inst):
+    code, text = cli(inst, "tokens", "create", "analyst")
+    token = text.splitlines()[0]
+    assert code == 0 and token.startswith("df_")
+    assert "analyst" in cli(inst, "tokens", "list")[1] and token not in cli(inst, "tokens", "list")[1]
+    assert "scopes=read" in cli(inst, "tokens", "list")[1]
+    assert cli(inst, "tokens", "create", "analyst")[0] == 1                           # active name exists
+    assert cli(inst, "tokens", "create", "x", "--scopes", "read:untrusted")[0] == 1   # not a datafeeder scope
+    code, text = cli(inst, "tokens", "rotate", "analyst")
+    assert code == 0 and text.splitlines()[0] != token and text.startswith("df_")
+    assert cli(inst, "tokens", "revoke", "analyst")[0] == 0
+    assert "revoked" in cli(inst, "tokens", "list")[1]
+    assert cli(inst, "tokens", "audit")[0] == 0
+    assert (inst.auth_db.stat().st_mode & 0o777) == 0o600
+
+
+def test_tokens_create_file_writes_mode_600_and_prints_no_token(inst):
+    path = inst.home / "secrets" / "mcp.token"
+    code, out = cli(inst, "tokens", "create", "mcp", "--file", str(path))
+    assert code == 0 and "df_" not in out and str(path) in out
+    token = path.read_text().strip()
+    assert token.startswith("df_") and len(token.split()) == 1
+    assert (path.stat().st_mode & 0o777) == 0o600
+    code, out = cli(inst, "tokens", "create", "mcp2", "--file", str(path))            # never overwrites
+    assert code == 1 and "already exists" in out
+    assert path.read_text().strip() == token
+    code, out = cli(inst, "tokens", "list")
+    assert "mcp " in out and "mcp2" not in out
+    assert token.split("_", 2)[2] not in cli(inst, "tokens", "audit")[1]
+
+
+def test_settings_changes_are_in_the_history_table(inst):
+    cli(inst, "domains", "allow", "cdn-api.cboe.com")
+    cli(inst, "watch", "add", "NVDA")
+    con = sqlite3.connect(inst.market_db)
+    rows = con.execute("SELECT actor, reason, key FROM settings_history ORDER BY id").fetchall()
+    con.close()
+    assert rows == [("user:cli", "domains allow cdn-api.cboe.com", "allowed_domains"), ("user:cli", "watch add NVDA", "watchlist")]
