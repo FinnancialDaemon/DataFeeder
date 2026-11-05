@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from datafeeder import lists as lists_mod
 from datafeeder.auth import AuthStore
 from datafeeder.clock import Clock
 from datafeeder.errors import AuthError, ConfigError
@@ -135,6 +136,9 @@ ROUTES = (        # all GET: the API has no write route
     _route("GET", f"{P}/bars/{{symbol}}", "bars", SCOPE),
     _route("GET", f"{P}/quotes/{{symbol}}", "quote", SCOPE),
     _route("GET", f"{P}/adjustments", "adjustments", SCOPE),
+    _route("GET", f"{P}/lists", "lists", SCOPE),
+    _route("GET", f"{P}/lists/{{name}}", "list_one", SCOPE),
+    _route("GET", f"{P}/levels", "levels", SCOPE),
 )
 
 
@@ -318,6 +322,11 @@ class FeederApp:
             return quality_of(source)
         names = {r["source"] for r in self.ctx.store.source_health()}
         qualities = {quality_of(n) for n in names if n in ADAPTERS}
+        for n in names:                  # a level's health row is "level:NAME"; its quality is its provider's
+            level = lists_mod.get_level(self.ctx.store, n[6:]) if n.startswith("level:") else None
+            adapter = lists_mod.provider_adapter(self.ctx.store, level["provider"]) if level else None
+            if adapter:
+                qualities.add(quality_of(adapter))
         return "delayed" if "delayed" in qualities else "n/a"
 
     def _h_health(self, params, query):
@@ -377,6 +386,37 @@ class FeederApp:
             _fail(404, "not_found", "no stored quote for this symbol", "datafeeder resources")
         return {"quote": {k: q.get(k) for k in QUOTE_FIELDS}, "quality": quality_of(q.get("source"))}
 
+
+    # lists and levels: read-only views of the user's collection plan (changed only at the CLI)
+    def _h_lists(self, params, query):
+        _unknown(query, set())
+        store = self.ctx.store
+        rows = [{"name": r["name"], "level": r["level"], "description": r["description"], "created_at": r["created_at"],
+                 "legacy": r["legacy"], "members": len(lists_mod.members(store, r["name"]))}
+                for r in lists_mod.list_lists(store)]
+        return {"lists": rows, "quality": "n/a"}
+
+    def _h_list_one(self, params, query):
+        _unknown(query, {"history"})
+        history = query.get("history", "false")
+        if history not in ("true", "false"):
+            _fail(422, "invalid_field", "history must be true or false", RULE)
+        name = params["name"]
+        row = lists_mod.get_list(self.ctx.store, name) if lists_mod.NAME_RE.match(name) else None
+        if row is None:
+            _fail(404, "not_found", "no such list", "datafeeder resources")
+        return {"list": {k: row[k] for k in ("name", "level", "description", "created_at", "legacy")},
+                "symbols": [m["symbol"] for m in lists_mod.members(self.ctx.store, name)],
+                "members": lists_mod.members(self.ctx.store, name, history == "true"), "quality": "n/a"}
+
+    def _h_levels(self, params, query):
+        _unknown(query, set())
+        store = self.ctx.store
+        views = [lists_mod.level_view(store, lv) for lv in lists_mod.list_levels(store)]
+        qualities = {v["quality"] for v in views if v["collecting"]}
+        return {"levels": views, "legacy_watchlist": [m["symbol"] for m in lists_mod.members(store, lists_mod.LEGACY)],
+                "warnings": lists_mod.overlap_warnings(store),
+                "quality": "delayed" if "delayed" in qualities else "n/a"}
 
 
 # ---- HTTP server ---------------------------------------------------------------------------------------

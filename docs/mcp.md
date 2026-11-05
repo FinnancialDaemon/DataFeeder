@@ -2,7 +2,7 @@
 
 `datafeeder mcp` is an MCP server on stdio for agents that need to **read** the stored prices. It is a thin wrapper over
 the REST API (`datafeeder_api.md`): every tool is one GET route, so it can do nothing the REST API cannot, and the REST API
-has no write route. Providers, domains, the watchlist and tokens are CLI-only and are not reachable by any agent.
+has no write route. Providers, domains, the watchlist, ticker lists, levels and tokens are CLI-only and are not reachable by any agent.
 
 Code: `src/datafeeder/mcp_server.py` (server), `src/datafeeder/cli.py` (`mcp` command). Skill: `skills/datafeeder/SKILL.md`.
 Tests: `tests/test_mcp_server.py` (mocked HTTP, the real API on loopback, and a real stdio subprocess).
@@ -37,6 +37,9 @@ agent learns how to read the results.
 | `get_quote` | `GET /v1/quotes/{symbol}` | `symbol` |
 | `list_symbols` | `GET /v1/symbols` | none |
 | `get_adjustments` | `GET /v1/adjustments` | `symbol` (optional), `limit` 1-5000 |
+| `list_lists` | `GET /v1/lists` | none |
+| `get_list` | `GET /v1/lists/{name}` | `name`, `history` (bool: also removed members) |
+| `list_levels` | `GET /v1/levels` | none |
 | `get_datafeeder_health` | `GET /v1/health` | none |
 
 A test checks that every REST route has a tool or a written reason in `NOT_EXPOSED` (currently none is hidden), so a new
@@ -44,7 +47,7 @@ route cannot appear unnoticed.
 
 ## Safety properties
 
-- Read-only: no tool writes; none touches providers, domains, the watchlist, tokens or `market.db` directly.
+- Read-only: no tool writes; none touches providers, domains, the watchlist, lists, levels, tokens or `market.db` directly.
 - Prices are numbers, so nothing needs quarantine today. The only key marked untrusted is a provider-health `detail`
   (`{"untrusted": true, "text": ...}`); no route returns one yet, the marking is there so a future route cannot leak it bare.
 - Arguments are validated twice: by the tool (limit range, dates, symbol list size, timeframe via the schema) and by the

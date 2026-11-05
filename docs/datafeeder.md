@@ -28,7 +28,7 @@ the scheduler, the API, the tokens and the MCP server are new (modelled on NewsF
   `run/datafeeder.pid`, `logs/datafeeder.log`. `--home ~/.trading --instance paper` works (the same home the trading system and
   NewsFeeder use). Port base 8700 (8800 for instance `live`) + 3 = **8703 / 8803**, loopback only.
 - **Mechanism vs politics.** The mechanism is the fetcher, parsers, store, scheduler, API. The politics, all in `market.db`:
-  which providers run and how often (`interval_s`, required, no default), how far back the first run reaches
+  which providers are enabled and, for the legacy watchlist only, how often (`interval_s`, optional, no default; without it the provider serves levels only), how far back the first run reaches
   (`backfill_days`, optional; unset means everything the provider returns), which hosts may be fetched, which symbols are
   collected, the contact address. Nothing is enabled by default. The shipped `cboe` entry is labelled "example, not a
   recommendation" and adopted only by `providers enable`.
@@ -93,6 +93,33 @@ URL but never the query string. The symbol check (`^[A-Z][A-Z0-9.-]{0,9}$`) runs
   a CLI change applies without a restart. A provider runs when due (`interval_s`, plus up to 10% jitter). If **every** symbol
   failed, the next run backs off exponentially (x2 per consecutive total failure, capped at 24 h); a partial failure keeps
   the schedule. The result is written to `source_health`. An empty watchlist is a successful no-op that says so.
+
+## Ticker lists and levels (decision 2026-11-05; `lists.py`)
+- **Lists** are named sets of symbols (`favorites`, `portfolios`, `semis`, ...); one symbol can be in several. **Levels** are data
+  granularities: `(provider, kind bars|quotes, timeframe, interval_s, max_symbols)`. Each list is assigned to at most one level
+  (or none: then it is not collected). All of it is user state in `market.db` (tables `levels`, `lists`, `list_members`,
+  `lists_history`, every change an audit row), managed **only at the CLI** (`lists ...`, `levels ...`); REST and MCP only read
+  (`/v1/lists`, `/v1/lists/{name}`, `/v1/levels`).
+- **Dedupe rule:** per level, the symbols collected are the union of the active members of all lists on that level, each fetched
+  once per cycle. A symbol in lists of *different* levels is collected at each of them, because the levels differ in data kind or
+  rate (daily bars at `scan`, delayed quotes at `hot`); that is by design, not a duplicate. Two levels with the same provider
+  and kind would fetch the same data twice; avoid that by putting the symbol on one of them.
+- **Cap:** `max_symbols` of a level is checked on `lists add`, `lists set-level` and `levels set --max-symbols`, counting the
+  union (a symbol shared by two lists counts once). A refused change applies nothing.
+- **Removal keeps history:** `lists remove` sets `removed_at` (row kept); `lists rm` soft-removes all members and drops the list;
+  `lists rename` moves the history with the list. Stored bars and quotes are never deleted by any of these.
+- **Scheduling:** each level runs on its own `interval_s` (jitter and backoff as for providers), with its provider's adapter
+  and backfill window, fetching one kind: a `bars` level fetches bars (with `bars_log` and split detection), a `quotes` level
+  fetches quotes. A level collects only when it has its own interval, its provider is stored **and enabled** (the provider's
+  `enabled` flag is the master switch; `providers enable NAME` needs no `--interval`, which applies to the legacy watchlist only) and it has symbols.
+  **De-duplication with the legacy list:** the legacy watchlist skips, per provider, any symbol that is a member of a list on a collecting level of that provider, for the kind that level collects (`1d` bars level: legacy bars; quotes level: legacy quotes); the other kind is still collected. `collect once SYMBOL...` fetches what you name. `levels list` and `/v1/levels` WARN (never refuse) when two collecting levels share provider, kind and symbols: fetched twice. Health is
+  recorded under the source name `level:NAME`. `collect once` runs the watchlist and every collecting level; `--level NAME` runs one.
+- **Examples:** `levels examples` shows `scan` (bars), `frequent` and `hot` (quotes, cap 100, a later provider may be TWS/IBKR),
+  labelled "example, not a recommendation", with no interval; `levels adopt NAME` copies one. Nothing is enabled by default.
+- **Legacy flat watchlist:** kept as it was (setting `watchlist`, `watch ...`, collected by each enabled provider on its own
+  interval, bars and quote), so existing homes and the 5-symbol live setup are unchanged. It appears in lists as the read-only
+  reserved list `default`. `lists adopt-watch NAME` moves it into a real list when the user is ready. There is no automatic copy,
+  so there is a single source of truth and nothing is fetched twice by accident.
 
 ## REST API, tokens, MCP
 See `datafeeder_api.md` and `mcp.md`. Same machinery as NewsFeeder: stdlib HTTP server on loopback, `Bearer df_<id>_<secret>`

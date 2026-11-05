@@ -1,6 +1,6 @@
 """Scheduler: a loop that runs due providers, stores new bars and quotes and records per-provider health.
 
-Mechanism only. `providers` and `watchlist` are callables (or plain values) read on every tick, so the user's choices in
+Mechanism only. `providers`, `watchlist` and `levels` (lists.runnable_levels) are callables (or plain values) read on every tick, so the user's choices in
 `market.db` (enabled providers, intervals, backfill window, watchlist) take effect without a restart and no policy is
 held here. One failing provider (or symbol) never stops the others. Backoff state is in memory only.
 """
@@ -11,6 +11,7 @@ from datetime import timedelta
 
 from datafeeder.collector import Report, collect
 from datafeeder.errors import FeedError
+from datafeeder.lists import legacy_skips
 from datafeeder.providers import make_provider
 
 BACKOFF_CAP_S = 86400.0      # mechanism limit on retry spacing, not a user preference
@@ -32,9 +33,9 @@ class ProviderConfig:
 
 
 class Scheduler:
-    def __init__(self, store, fetcher, clock, providers, watchlist=None, *, rng=random.random):
+    def __init__(self, store, fetcher, clock, providers, watchlist=None, levels=None, *, rng=random.random):
         self.store, self.fetcher, self.clock = store, fetcher, clock
-        self._providers, self._watchlist, self._rng = providers, watchlist, rng
+        self._providers, self._watchlist, self._levels, self._rng = providers, watchlist, levels, rng
         self._due: dict[str, object] = {}        # provider -> next due datetime
         self._failures: dict[str, int] = {}
 
@@ -46,6 +47,16 @@ class Scheduler:
         w = self._watchlist() if callable(self._watchlist) else self._watchlist
         return list(w or [])
 
+    def _level_plans(self) -> list[dict]:
+        """The levels that collect now (lists.runnable_levels): name, provider, adapter, kind, timeframe, interval_s,
+        symbols (the union of its lists, each once) and the provider's backfill window."""
+        raw = self._levels() if callable(self._levels) else self._levels
+        return list(raw or [])
+
+    def due_levels(self) -> list[dict]:
+        now = self.clock.now()
+        return [p for p in self._level_plans() if p["interval_s"] > 0 and self._due.get(f"level:{p['name']}", now) <= now]
+
     def due(self) -> list[ProviderConfig]:
         now = self.clock.now()
         return [c for c in self._configs() if c.enabled and c.interval_s > 0 and self._due.get(c.name, now) <= now]
@@ -53,36 +64,63 @@ class Scheduler:
     def tick(self) -> dict[str, Report]:
         """Run every enabled provider that is due once. Returns a report per provider that ran."""
         symbols = self._watch()
-        return {cfg.name: self.run_provider(cfg, symbols) for cfg in self.due()}
+        reports = {cfg.name: self.run_provider(cfg, symbols) for cfg in self.due()}
+        reports.update({f"level:{p['name']}": self.run_level(p) for p in self.due_levels()})
+        return reports
 
-    def collect_once(self, symbols=None) -> dict[str, Report]:
-        """Run every enabled provider now, ignoring the schedule (the CLI's `collect once`). `symbols` replaces the
-        watchlist for this run."""
+    def collect_once(self, symbols=None, level=None) -> dict[str, Report]:
+        """Run now, ignoring the schedule (the CLI's `collect once`). Default: every enabled provider on the watchlist
+        and every level that collects (a provider with no legacy interval is enabled for levels only and is not run on the
+        watchlist). `symbols` replaces the watchlist for the provider runs and skips the levels;
+        `level` runs only that level."""
+        if level is not None:
+            return {f"level:{p['name']}": self.run_level(p) for p in self._level_plans() if p["name"] == level}
+        symbols_given = bool(symbols)
         symbols = list(symbols) if symbols else self._watch()
-        return {c.name: self.run_provider(c, symbols) for c in self._configs() if c.enabled}
+        reports = {c.name: self.run_provider(c, symbols, not symbols_given) for c in self._configs() if c.enabled and (c.interval_s > 0 or symbols_given)}
+        if not symbols_given:
+            reports.update({f"level:{p['name']}": self.run_level(p) for p in self._level_plans()})
+        return reports
 
-    def run_provider(self, cfg: ProviderConfig, symbols: list[str]) -> Report:
+    def run_level(self, plan: dict) -> Report:
+        """One cycle of a level: its symbols (already the union of its lists, each once), one kind of data."""
+        now = self.clock.now()
+        key = f"level:{plan['name']}"
+        kinds = ("bars",) if plan["kind"] == "bars" else ("quote",)
+        try:
+            provider = make_provider(plan["adapter"])
+            rep = collect(plan["symbols"], self.store, provider, self.fetcher, self.clock,
+                          backfill_days=plan.get("backfill_days"), kinds=kinds, timeframe=plan.get("timeframe") or "1d")
+        except FeedError as e:
+            rep = Report(symbols_failed=1, errors=[str(e)])
+        rep.provider = key
+        self._finish(key, plan["interval_s"], rep, plan["symbols"], now)
+        return rep
+
+    def run_provider(self, cfg: ProviderConfig, symbols: list[str], dedupe: bool = True) -> Report:
         now = self.clock.now()
         try:
             provider = make_provider(cfg.adapter)
-            rep = collect(symbols, self.store, provider, self.fetcher, self.clock, backfill_days=cfg.backfill_days)
+            skip = legacy_skips(self._level_plans(), cfg.name) if dedupe else None    # symbols a collecting level already fetches
+            rep = collect(symbols, self.store, provider, self.fetcher, self.clock, backfill_days=cfg.backfill_days, skip=skip)
             rep.provider = cfg.name
         except FeedError as e:
             rep = Report(provider=cfg.name, symbols_failed=1, errors=[str(e)])
-        self._finish(cfg, rep, symbols, now)
+        self._finish(cfg.name, cfg.interval_s, rep, symbols, now)
         return rep
 
-    def _finish(self, cfg: ProviderConfig, rep: Report, symbols, now) -> None:
+    def _finish(self, key: str, interval_s: float, rep: Report, symbols, now) -> None:
+        """Schedule the next run of `key` (a provider name or `level:NAME`) and record its health under that name."""
         if rep.failed:
-            self._failures[cfg.name] = self._failures.get(cfg.name, 0) + 1
-            delay = min(cfg.interval_s * 2 ** self._failures[cfg.name], BACKOFF_CAP_S)
+            self._failures[key] = self._failures.get(key, 0) + 1
+            delay = min(interval_s * 2 ** self._failures[key], BACKOFF_CAP_S)
         else:
-            self._failures[cfg.name] = 0
-            delay = cfg.interval_s
-        self._due[cfg.name] = now + timedelta(seconds=delay * (1 + JITTER_FRACTION * self._rng()))
+            self._failures[key] = 0
+            delay = interval_s
+        self._due[key] = now + timedelta(seconds=delay * (1 + JITTER_FRACTION * self._rng()))
         detail = rep.summary() if symbols else "no symbols watched (datafeeder watch add SYMBOL)"
         try:
-            self.store.record_source_health(cfg.name, rep.ok, detail, now)
+            self.store.record_source_health(key, rep.ok, detail, now)
         except Exception:    # health reporting must not stop the run
             pass
 

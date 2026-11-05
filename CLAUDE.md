@@ -13,7 +13,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
 
 ## Layout
 - `src/datafeeder/`: `api.py` (REST), `auth.py` (`df_...` tokens, `datafeeder-auth.db`), `crawler.py` (scheduler),
-  `collector.py` (bars backfill then incremental, quote), `providers.py` (adapters behind a small interface; `cboe` only),
+  `collector.py` (bars backfill then incremental, quote), `lists.py` (ticker lists and levels: the user's collection plan, CLI-managed, REST/MCP read-only), `providers.py` (adapters behind a small interface; `cboe` only),
   `fetch.py` (HTTP fetcher with domain allow-list, symbol check, contact), `store.py` (`market.db`), `settings.py`, `cli.py`,
   `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
 - `install.sh` (venv from the lock files, package, `pip check`) and `setup.sh` (wizard over the CLI; same interface as NewsFeeder's), repo root; `docs/install.md`.
@@ -32,7 +32,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
 - **Standalone:** import nothing from the trading system, NewsFeeder or any other project (a test enforces it); call no other component.
 - **Read-only API:** no write route, ever. What is collected (providers, intervals, backfill window, domains, watchlist, contact)
   is changed only by the person at the CLI and is stored in `market.db`, never as constants in code. Nothing is enabled by
-  default and there is no default interval; shipped examples are labelled "example, not a recommendation".
+  default and there is no default interval (a provider's `--interval` is optional: it only schedules the legacy watchlist; levels have their own); shipped examples are labelled "example, not a recommendation".
 - **Mechanism vs politics:** this repo provides mechanism; the user decides which providers, intervals, domains and symbols.
 - **Data quality is stated:** every response carries `quality` (`delayed` for Cboe data, else `n/a`). Delayed data is research
   grade, not for execution. Never present it as real time.

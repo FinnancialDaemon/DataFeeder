@@ -63,13 +63,14 @@ def test_nothing_is_enabled_by_default_and_examples_are_labelled(inst):
 
 
 def test_enable_needs_an_interval_the_user_chooses(inst):
-    code, text = cli(inst, "providers", "enable", "cboe")
-    assert code == 2 and "no default" in text and stored(inst) == []
+    code, text = cli(inst, "providers", "enable", "cboe")        # no interval: enabled for levels only
+    assert code == 0 and "levels only" in text and stored(inst)[0]["interval_s"] == 0 and stored(inst)[0]["enabled"]
+    assert cli(inst, "providers", "disable", "cboe")[0] == 0
     assert cli(inst, "providers", "enable", "cboe", "--interval", "0")[0] == 2
     assert cli(inst, "providers", "enable", "cboe", "--interval", "60", "--backfill-days", "0")[0] == 2
     assert cli(inst, "providers", "enable", "nope", "--interval", "60")[0] == 2
     code, text = cli(inst, "providers", "enable", "cboe", "--interval", "120")
-    assert code == 0 and "domains list" in text and "everything the provider returns" in text
+    assert code == 0 and "domains list" in text
     row = stored(inst)[0]
     assert row == {"name": "cboe", "adapter": "cboe", "enabled": True, "interval_s": 120.0, "backfill_days": None}
     assert cli(inst, "providers", "enable", "cboe", "--interval", "300", "--backfill-days", "90")[0] == 0

@@ -3,12 +3,16 @@
   datafeeder [--home DIR] [--instance NAME] [--port N] COMMAND
     run                                              the daemon in the foreground (default when no command is given)
     start | stop                                     the daemon in the background (pidfile, log file)
-    providers list|enable NAME --interval SECONDS [--backfill-days N]|disable NAME
+    providers list|enable NAME [--interval SECONDS] [--backfill-days N]|disable NAME
     domains list|allow HOST|deny HOST                (the fetcher's domain allow-list)
     watch list|add SYMBOL...|rm SYMBOL...            (the symbols to collect)
+    lists list|show NAME|create NAME [--level L] [--description T]|rm NAME|rename OLD NEW|add NAME SYMBOL...|
+          remove NAME SYMBOL...|set-level NAME LEVEL|none|adopt-watch NAME     (named ticker lists)
+    levels list|examples|adopt NAME|add NAME --provider P --kind bars|quotes [--interval S] [--max-symbols N]|
+           set NAME [--provider P] [--interval S|none] [--max-symbols N|none] [--timeframe T] [--description T]|rm NAME
     adjust-tolerance show|set FRACTION               (re-adjustment check, e.g. 0.005 = 0.5%)
     contact show|set EMAIL                           (sent in the User-Agent)
-    collect once [SYMBOL...]                         (every enabled provider now; the daemon does this on a schedule)
+    collect once [SYMBOL...] [--level NAME]          (every enabled provider and level now; the daemon does this on a schedule)
     bars SYMBOL [--start D] [--end D] [--limit N]    stored daily bars
     symbols                                          what is stored, per symbol
     quote SYMBOL                                     the last stored quote
@@ -32,7 +36,7 @@ import urllib.request
 from datetime import timedelta
 from pathlib import Path
 
-from datafeeder import config, daemon, settings
+from datafeeder import config, daemon, lists, settings
 from datafeeder import providers as providers_mod
 from datafeeder.auth import AuthStore, parse_ttl
 from datafeeder.clock import SystemClock
@@ -65,6 +69,10 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _domains(args, store, out)
             if cmd == "watch":
                 return _watch(args, store, out)
+            if cmd == "lists":
+                return _lists(args, store, out)
+            if cmd == "levels":
+                return _levels(args, store, out)
             if cmd == "adjust-tolerance":
                 return _adjust_tolerance(args, store, out)
             if cmd == "contact":
@@ -99,7 +107,7 @@ def _providers(args, store, out):
                 f"{int(p.get('interval_s', 0)):>8}s {(str(days) + 'd') if days else 'all':>9}")
         shown = [e for e in providers_mod.EXAMPLE_PROVIDERS if e["name"] not in by_name]
         if shown:
-            out(f"not adopted yet ({EXAMPLE_LABEL}; adopt with: providers enable NAME --interval SECONDS):")
+            out(f"not adopted yet ({EXAMPLE_LABEL}; adopt with: providers enable NAME [--interval SECONDS]):")
             for e in shown:
                 out(f"  {e['name']:12} {e['adapter']:10} data is {e['quality']}; needs domain {', '.join(e['hosts'])}")
         return 0
@@ -112,16 +120,14 @@ def _providers(args, store, out):
                 return 2
             by_name[name] = {"name": name, "adapter": example["adapter"]}
             stored.append(by_name[name])
-        if args.interval is None:
-            out("error: give --interval SECONDS: how often to fetch is your choice, there is no default")
-            return 2
-        if args.interval <= 0:
+        if args.interval is not None and args.interval <= 0:
             out("error: --interval must be a positive number of seconds")
             return 2
         if args.backfill_days is not None and args.backfill_days <= 0:
             out("error: --backfill-days must be a positive number of days")
             return 2
-        by_name[name].update(enabled=True, interval_s=args.interval)
+        # No --interval: enabled for level use only (interval 0); the legacy watchlist is not collected for this provider.
+        by_name[name].update(enabled=True, interval_s=args.interval or 0)
         if args.backfill_days is not None:
             by_name[name]["backfill_days"] = args.backfill_days
         by_name[name].setdefault("backfill_days", None)
@@ -131,7 +137,7 @@ def _providers(args, store, out):
             return 2
         by_name[name]["enabled"] = False
     changed = store.set_setting(settings.PROVIDERS_KEY, stored, actor=ACTOR, reason=f"providers {cmd} {name}")
-    out(f"{name}: {'enabled, every ' + str(args.interval) + 's' if cmd == 'enable' else 'disabled'}"
+    out(f"{name}: {('enabled, every ' + str(args.interval) + 's' if args.interval else 'enabled for levels only (no legacy interval)') if cmd == 'enable' else 'disabled'}"
         + ("" if changed else " (no change)"))
     if cmd == "enable":
         out("the fetcher reaches only allowed domains: see 'domains list'")
@@ -227,6 +233,138 @@ def _contact(args, store, out):
     return 0
 
 
+# ---- lists and levels (user politics, stored in market.db) -------------------------------------------------------
+def _lists(args, store, out):
+    """Named ticker lists. A symbol may be in many lists; per level the union of its lists is collected once."""
+    cmd = args.lists_cmd
+    kw = {"actor": ACTOR}
+    try:
+        if cmd == "list":
+            rows = lists.list_lists(store)
+            for r in rows:
+                n = len(lists.members(store, r["name"]))
+                out(f"{r['name']:16} level={r['level'] or '-':10} {n:>4} symbols  {r['description']}")
+            if not rows:
+                out("no lists; create one with: lists create NAME")
+            return 0
+        name = args.name.strip().lower()
+        if cmd == "show":
+            row = lists.get_list(store, name)
+            if row is None:
+                out(f"error: no list {name!r}")
+                return 2
+            level = lists.get_level(store, row["level"]) if row["level"] else None
+            out(f"{name}: level {row['level'] or '-'}" + (f" ({level['kind']} via {level['provider']}, "
+                f"{'every ' + str(int(level['interval_s'])) + 's' if level['interval_s'] else 'no interval set'})" if level else "")
+                + (f"; {row['description']}" if row["description"] else ""))
+            for m in lists.members(store, name):
+                out(f"  {m['symbol']:10} since {m['added_at'] or '-'}")
+            if row["level"]:
+                others = [x for x in lists.level_view(store, level)["lists"] if x != name]
+                if others:
+                    out(f"  (level {row['level']} also holds lists: {', '.join(others)}; shared symbols are collected once)")
+            return 0
+        if cmd == "create":
+            lists.create_list(store, name, args.level, args.description or "", reason=f"lists create {name}", **kw)
+            out(f"list {name}: created" + (f", level {args.level}" if args.level else ", no level (not collected)"))
+        elif cmd == "rm":
+            lists.remove_list(store, name, reason=f"lists rm {name}", **kw)
+            out(f"list {name}: removed (stored bars and quotes are kept)")
+        elif cmd == "rename":
+            lists.rename_list(store, name, args.new, reason=f"lists rename {name} {args.new}", **kw)
+            out(f"list {name}: renamed to {args.new.strip().lower()}")
+        elif cmd == "add":
+            new = lists.add_members(store, name, args.symbols, reason=f"lists add {name}", **kw)
+            out(f"{name}: " + (f"added {', '.join(new)}" if new else "no change"))
+        elif cmd == "remove":
+            done = lists.remove_members(store, name, args.symbols, reason=f"lists remove {name}", **kw)
+            out(f"{name}: removed {', '.join(done)} (history kept; stored data kept)")
+        elif cmd == "set-level":
+            level = None if args.level.lower() == "none" else args.level.strip().lower()
+            lists.set_list_level(store, name, level, reason=f"lists set-level {name} {level}", **kw)
+            out(f"list {name}: level {level or 'none (not collected)'}")
+        else:  # adopt-watch
+            moved = lists.adopt_watch(store, name, reason=f"lists adopt-watch {name}", **kw)
+            out(f"moved {len(moved)} symbols from the legacy watchlist into list {name}; assign a level: lists set-level {name} LEVEL")
+    except DataFeederError as e:
+        out(f"error: {e}")
+        return 2
+    return 0
+
+
+def _interval_arg(text, what):
+    if text is None:
+        return None
+    if text.lower() == "none":
+        return "clear"
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        raise lists.ListsError(f"{what} must be a positive number or 'none'")
+    return value
+
+
+def _levels(args, store, out):
+    """Levels: data granularities with their own provider, kind and refresh rate. No interval ships; you set one."""
+    cmd = args.levels_cmd
+    kw = {"actor": ACTOR}
+    try:
+        if cmd == "list":
+            rows = lists.list_levels(store)
+            for lv in rows:
+                v = lists.level_view(store, lv)
+                out(f"{lv['name']:12} {lv['provider']:8} {lv['kind']:6} {lv['timeframe'] or '-':4} "
+                    f"{(str(int(lv['interval_s'])) + 's') if lv['interval_s'] else 'no interval':>12} "
+                    f"cap {int(lv['max_symbols']) if lv['max_symbols'] else '-':>4} {v['symbol_count']:>4} symbols "
+                    f"lists={','.join(v['lists']) or '-'} " + ("collecting" if v["collecting"] else "idle: " + "; ".join(v["not_collecting_because"])))
+            if not rows:
+                out("no levels; see the examples with: levels examples")
+            for w in lists.overlap_warnings(store):
+                out(f"WARNING: {w}")
+            return 0
+        if cmd == "examples":
+            out(f"shipped levels ({EXAMPLE_LABEL}); none has an interval, adopt one with: levels adopt NAME")
+            for e in lists.EXAMPLE_LEVELS:
+                out(f"  {e['name']:10} {e['provider']:6} {e['kind']:6} cap {e['max_symbols'] or '-'}  {e['description']}")
+            return 0
+        name = args.name.strip().lower()
+        if cmd == "adopt":
+            lists.adopt_example_level(store, name, reason=f"levels adopt {name}", **kw)
+            out(f"level {name}: adopted from the examples with no interval; set one: levels set {name} --interval SECONDS")
+        elif cmd == "add":
+            interval = _interval_arg(args.interval, "interval")
+            lists.add_level(store, name, args.provider, args.kind, args.timeframe, None if interval == "clear" else interval,
+                            args.max_symbols, args.description or "", reason=f"levels add {name}", **kw)
+            out(f"level {name}: added" + ("" if args.interval else " with no interval (nothing is collected until you set one)"))
+        elif cmd == "rm":
+            lists.remove_level(store, name, reason=f"levels rm {name}", **kw)
+            out(f"level {name}: removed")
+        else:  # set
+            changes = {}
+            if args.provider:
+                changes["provider"] = args.provider
+            if args.timeframe:
+                changes["timeframe"] = args.timeframe
+            if args.description is not None:
+                changes["description"] = args.description
+            for flag, key in (("interval", "interval_s"), ("max_symbols", "max_symbols")):
+                text = getattr(args, flag)
+                if text is not None:
+                    value = _interval_arg(text, flag.replace("_", " "))
+                    changes[key] = None if value == "clear" else value
+            if not changes:
+                out("error: nothing to change; give --provider, --interval, --max-symbols, --timeframe or --description")
+                return 2
+            lists.set_level(store, name, reason=f"levels set {name}", **kw, **changes)
+            out(f"level {name}: updated")
+    except DataFeederError as e:
+        out(f"error: {e}")
+        return 2
+    return 0
+
+
 # ---- collect, read, status ---------------------------------------------------------------------------------------
 def _collect(args, store, clock, fetcher, out):
     from datafeeder.crawler import Scheduler
@@ -235,17 +373,28 @@ def _collect(args, store, clock, fetcher, out):
         out("no provider is enabled; see: datafeeder providers list")
         return 2
     symbols = None
-    if args.symbols:
+    if args.level:
+        if lists.get_level(store, args.level) is None:
+            out(f"error: no level {args.level!r}; see: levels list")
+            return 2
+        if args.symbols:
+            out("error: give SYMBOL... or --level, not both")
+            return 2
+    elif args.symbols:
         symbols = _symbols_arg(args.symbols, out)
         if symbols is None:
             return 2
-    elif not settings.stored_watch(store):
+    elif not settings.stored_watch(store) and not lists.runnable_levels(store):
         out("no watched symbols; add some with: datafeeder watch add SYMBOL... (or: collect once SYMBOL...)")
         return 2
     if fetcher is None:
         fetcher = HttpFetcher(settings.stored_domains(store),
                               contact=resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0])
-    reports = Scheduler(store, fetcher, clock, stored, lambda: settings.stored_watch(store)).collect_once(symbols)
+    reports = Scheduler(store, fetcher, clock, stored, lambda: settings.stored_watch(store),
+                        lambda: lists.runnable_levels(store)).collect_once(symbols, args.level)
+    if args.level and not reports:
+        out(f"level {args.level!r} does not collect now: " + "; ".join(lists.level_view(store, lists.get_level(store, args.level))["not_collecting_because"]))
+        return 2
     failed = 0
     for name, rep in reports.items():
         failed += rep.failed or (bool(rep.errors) and rep.symbols_ok == 0)
@@ -295,7 +444,8 @@ def _status(instance, store, out):
     watched = settings.stored_watch(store)
     summary = store.summary()
     out(f"market.db: {sum(r['bars'] for r in summary)} daily bars in {len(summary)} symbols; "
-        f"enabled providers: {', '.join(enabled) or 'none'}; watched: {len(watched)}")
+        f"enabled providers: {', '.join(enabled) or 'none'}; watched: {len(watched)}; "
+        f"lists: {len(lists.list_lists(store)) - bool(watched)}; levels: {len(lists.list_levels(store))}")
     health = {h["source"]: h for h in store.source_health()}
     for name in sorted(set(health) | {p["name"] for p in providers}):
         h = health.get(name)
@@ -425,7 +575,8 @@ def build_parser():
     ss.add_parser("list", help="stored providers and the shipped examples")
     en = ss.add_parser("enable", help="enable (and adopt, for an example) a provider; you give the interval")
     en.add_argument("name")
-    en.add_argument("--interval", type=float, help="seconds between collections (required, no default)")
+    en.add_argument("--interval", type=float, help="seconds between collections of the legacy watchlist (optional, no default; "
+                    "without it the provider is enabled for levels only)")
     en.add_argument("--backfill-days", type=int, help="how far back the first run reaches (default: all the provider returns)")
     ss.add_parser("disable", help="stop collecting from a provider").add_argument("name")
     d = fs.add_parser("domains", help="the fetcher's domain allow-list")
@@ -448,13 +599,55 @@ def build_parser():
     cts.add_parser("set").add_argument("email")
     c = fs.add_parser("collect", help="fetch every enabled provider now")
     co = c.add_subparsers(dest="collect_cmd", required=True).add_parser("once")
-    co.add_argument("symbols", nargs="*", metavar="SYMBOL", help="only these symbols (default: the watchlist)")
+    co.add_argument("symbols", nargs="*", metavar="SYMBOL", help="only these symbols (default: the watchlist and the levels)")
+    co.add_argument("--level", help="only this level (its lists' symbols, one kind of data)")
     b = fs.add_parser("bars", help="stored daily bars, oldest first")
     b.add_argument("symbol")
     b.add_argument("--start", help="YYYY-MM-DD")
     b.add_argument("--end", help="YYYY-MM-DD")
     b.add_argument("--limit", type=int, help="the last N bars")
     fs.add_parser("symbols", help="what is stored, per symbol")
+    ls = fs.add_parser("lists", help="named ticker lists, each optionally assigned to a level").add_subparsers(dest="lists_cmd", required=True)
+    ls.add_parser("list", help="every list")
+    ls.add_parser("show", help="one list and its members").add_argument("name")
+    lc = ls.add_parser("create", help="create an empty list")
+    lc.add_argument("name")
+    lc.add_argument("--level", help="assign it to this level now (default: none, so it is not collected)")
+    lc.add_argument("--description")
+    ls.add_parser("rm", help="remove a list (stored bars and quotes stay)").add_argument("name")
+    lr = ls.add_parser("rename", help="rename a list (its history follows)")
+    lr.add_argument("name")
+    lr.add_argument("new")
+    la = ls.add_parser("add", help="add symbols to a list")
+    la.add_argument("name")
+    la.add_argument("symbols", nargs="+", metavar="SYMBOL")
+    lm = ls.add_parser("remove", help="remove symbols from a list (the row is kept with removed_at)")
+    lm.add_argument("name")
+    lm.add_argument("symbols", nargs="+", metavar="SYMBOL")
+    sl = ls.add_parser("set-level", help="assign a list to a level, or 'none'")
+    sl.add_argument("name")
+    sl.add_argument("level")
+    ls.add_parser("adopt-watch", help="move the legacy flat watchlist into a list").add_argument("name")
+    lv = fs.add_parser("levels", help="data granularities: provider, kind, refresh interval, symbol cap").add_subparsers(dest="levels_cmd", required=True)
+    lv.add_parser("list")
+    lv.add_parser("examples", help=f"the shipped levels ({EXAMPLE_LABEL})")
+    lv.add_parser("adopt", help="add a shipped example level (no interval)").add_argument("name")
+    la = lv.add_parser("add", help="add a level")
+    la.add_argument("name")
+    la.add_argument("--provider", required=True, help="a provider name from 'providers list'")
+    la.add_argument("--kind", required=True, choices=["bars", "quotes"])
+    la.add_argument("--timeframe", help="bars only (default 1d)")
+    la.add_argument("--interval", help="seconds between collections (default: none, nothing collected until set)")
+    la.add_argument("--max-symbols", type=int)
+    la.add_argument("--description")
+    lset = lv.add_parser("set", help="change a level; --interval none and --max-symbols none clear them")
+    lset.add_argument("name")
+    lset.add_argument("--provider")
+    lset.add_argument("--timeframe")
+    lset.add_argument("--interval")
+    lset.add_argument("--max-symbols", dest="max_symbols")
+    lset.add_argument("--description")
+    lv.add_parser("rm", help="remove an unused level").add_argument("name")
     fs.add_parser("quote", help="the last stored quote").add_argument("symbol")
     fs.add_parser("status", help="bar counts, provider health, daemon state")
     m = fs.add_parser("mcp", help="MCP tool server on stdio for agents (read-only, needs the [mcp] extra)")

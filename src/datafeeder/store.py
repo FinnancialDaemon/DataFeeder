@@ -55,6 +55,25 @@ CREATE TABLE IF NOT EXISTS adjustment_events (
     tolerance REAL NOT NULL, bars_rewritten INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS adjustment_events_symbol ON adjustment_events (symbol, detected_at);
+-- Ticker lists and levels (the user's collection plan; managed at the CLI only, see lists.py). A level is a data
+-- granularity with its own provider, kind ('bars' or 'quotes') and refresh interval; a list is a named set of symbols
+-- assigned to at most one level. Members are never deleted: removing one sets removed_at.
+CREATE TABLE IF NOT EXISTS levels (
+    name TEXT PRIMARY KEY, provider TEXT NOT NULL, kind TEXT NOT NULL, timeframe TEXT, interval_s REAL,
+    max_symbols INTEGER, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lists (
+    name TEXT PRIMARY KEY, level TEXT, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS list_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, list TEXT NOT NULL, symbol TEXT NOT NULL, added_at TEXT NOT NULL, removed_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS list_members_active ON list_members (list, symbol) WHERE removed_at IS NULL;
+CREATE INDEX IF NOT EXISTS list_members_symbol ON list_members (symbol);
+CREATE TABLE IF NOT EXISTS lists_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL,
+    subject TEXT NOT NULL, old_value TEXT, new_value TEXT
+);
 """
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 DETAIL_MAX = 300

@@ -47,7 +47,13 @@ class Report:
                 + (f"; {len(self.errors)} errors: {self.errors[0][:200]}" if self.errors else ""))
 
 
-def collect(symbols, store: MarketStore, provider, fetcher, clock, *, backfill_days: int | None = None) -> Report:
+def collect(symbols, store: MarketStore, provider, fetcher, clock, *, backfill_days: int | None = None,
+            kinds=("bars", "quote"), timeframe: str = TIMEFRAME, skip=None) -> Report:
+    """`kinds` picks what to fetch per symbol: "bars", "quote" or both (a list level fetches one kind). Each symbol of
+    `symbols` is fetched once per call; callers pass a de-duplicated set.
+    `skip` maps a kind ("bars"/"quote") to symbols not to fetch for that kind (already collected by a level); a symbol left
+    with no step is not counted."""
+    skip = skip or {}
     report = Report(provider=provider.name)
     now = clock.now()
     start = (now - timedelta(days=int(backfill_days))).date().isoformat() if backfill_days else None
@@ -59,8 +65,12 @@ def collect(symbols, store: MarketStore, provider, fetcher, clock, *, backfill_d
             report.symbols_failed += 1
             continue
         failed = False
-        for what, step in (("bars", lambda: _bars(sym, store, provider, fetcher, start, report)),
-                           ("quote", lambda: _quote(sym, store, provider, fetcher, now, report))):
+        steps = (("bars", lambda: _bars(sym, store, provider, fetcher, start, report, timeframe)),
+                 ("quote", lambda: _quote(sym, store, provider, fetcher, now, report)))
+        todo = [s for s in steps if s[0] in kinds and sym not in skip.get(s[0], ())]
+        if not todo:
+            continue
+        for what, step in todo:
             try:
                 step()
             except Exception as e:    # any failure of one step is isolated, whatever its type
@@ -96,36 +106,36 @@ def _find_readjustment(stored: list[dict], fetched: dict, tolerance: float) -> d
             "ratio": old["close"] / new["close"], "tolerance": tolerance}
 
 
-def _bars(sym, store, provider, fetcher, start, report) -> None:
-    last = store.last_bar_ts(sym, TIMEFRAME)
-    text = fetcher.fetch(provider.bars_request(sym, TIMEFRAME)).text
+def _bars(sym, store, provider, fetcher, start, report, timeframe=TIMEFRAME) -> None:
+    last = store.last_bar_ts(sym, timeframe)
+    text = fetcher.fetch(provider.bars_request(sym, timeframe)).text
     if last is None:
         bars = provider.parse_bars(text, start)
         report.new_bars += len(bars)
-        store.append_bars(sym, TIMEFRAME, bars, source=provider.name)
+        store.append_bars(sym, timeframe, bars, source=provider.name)
         return
     full = provider.parse_bars(text, None)
     bars = [b for b in full if b["ts"] >= last]
     # Re-adjustment check: only bars strictly before `last` (the last bar is legitimately revised while the day is
     # open) and only dates the payload also contains. A payload that is only a window has no overlap and is skipped.
-    stored = store.read_bars(sym, TIMEFRAME, end=last)
+    stored = store.read_bars(sym, timeframe, end=last)
     stored = [b for b in stored if b["ts"] < last]
     event = _find_readjustment(stored, {b["ts"]: b for b in full}, settings.adjust_tolerance(store))
     if event is not None:
         oldest = stored[0]["ts"]
         rewrite = [b for b in full if b["ts"] >= oldest]       # keeps the window the user's backfill chose
-        changed = store.apply_adjustment(sym, TIMEFRAME, rewrite, provider.name, event)
+        changed = store.apply_adjustment(sym, timeframe, rewrite, provider.name, event)
         report.new_bars += sum(1 for b in bars if b["ts"] > last)
         report.revised_bars += max(0, changed - sum(1 for b in bars if b["ts"] > last))
         report.adjustments.append(f"{sym} x{event['ratio']:.4g}")
         return
-    previous = {b["ts"]: b for b in store.read_bars(sym, TIMEFRAME, start=last, end=last)}
+    previous = {b["ts"]: b for b in store.read_bars(sym, timeframe, start=last, end=last)}
     for b in bars:
         old = previous.get(b["ts"])
         if old is not None and any(old[k] != b[k] for k in ("open", "high", "low", "close", "volume")):
             report.revised_bars += 1
     report.new_bars += sum(1 for b in bars if b["ts"] > last)
-    store.append_bars(sym, TIMEFRAME, bars, source=provider.name)
+    store.append_bars(sym, timeframe, bars, source=provider.name)
 
 
 def _quote(sym, store, provider, fetcher, now, report) -> None:

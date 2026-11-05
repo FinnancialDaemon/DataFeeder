@@ -149,6 +149,51 @@ No parameters. The most recent stored quote (latest `ts`):
 `bid`, `ask`, `volume`, `prev_close` may be `null`. No stored quote: **404** `not_found`. `ts` is the provider's time text (for
 Cboe the exchange's local time without a zone), not UTC.
 
+### GET /v1/lists
+
+The user's named ticker lists (managed only at the CLI: `datafeeder lists ...`). No parameters.
+
+```json
+{"lists": [{"name": "favorites", "level": "hot", "description": "...", "created_at": "2026-11-05T...Z", "legacy": false, "members": 12}],
+ "quality": "n/a"}
+```
+
+`level` is the level the list is assigned to, or `null` (a list with no level is not collected). `members` counts active
+members. The reserved list `default` (`legacy: true`, `created_at: null`) is the older flat watchlist (`datafeeder watch ...`);
+it appears only while it is not empty, is collected on each enabled provider's own interval (bars and quote; a provider enabled without `--interval` does not collect it), skips any symbol and kind a collecting level of the same provider already collects, and is changed with
+`watch`, not `lists`. A symbol may be in several lists.
+
+### GET /v1/lists/{name}
+
+One list. Optional `history=true|false` (default false; anything else is 422). 404 `not_found` for an unknown or malformed name.
+
+```json
+{"list": {"name": "semis", "level": "scan", "description": "", "created_at": "...", "legacy": false},
+ "symbols": ["AMD"],
+ "members": [{"symbol": "AMD", "added_at": "...", "removed_at": null}], "quality": "n/a"}
+```
+
+`symbols` are the active members. `members` has the same active ones; with `history=true` it also lists members that were
+removed (`removed_at` set), oldest first per symbol, so you can see when a symbol entered and left a list.
+
+### GET /v1/levels
+
+The collection levels (data granularities) and, for each, what is collected. No parameters.
+
+```json
+{"levels": [{"name": "scan", "provider": "cboe", "kind": "bars", "timeframe": "1d", "interval_s": 3600.0, "max_symbols": null,
+             "description": "...", "created_at": "...", "lists": ["favorites", "semis"], "symbols": ["AMD", "NVDA"],
+             "symbol_count": 2, "collecting": true, "not_collecting_because": [], "quality": "delayed"}],
+ "legacy_watchlist": ["SOXX"], "warnings": [], "quality": "delayed"}
+```
+
+`symbols` is the **effective collection set**: the union of the active members of every list assigned to the level, each symbol
+once, however many lists hold it. `kind` is `bars` (daily bars) or `quotes` (quote snapshots); `interval_s` and `max_symbols` are
+`null` when the user has set none. `collecting` is true only when the level has its own interval, its provider is stored and enabled
+(`providers enable NAME`; the provider's own `--interval` is not needed) and it has symbols; otherwise `not_collecting_because` lists the reasons. A symbol in lists of **different** levels is collected
+at each of those levels (different kind or rate, not a duplicate). Top-level `quality` is `delayed` when a collecting level uses
+a delayed provider. `legacy_watchlist` is the flat watchlist, collected on the provider's own interval; it skips symbols (per provider, and per kind: a `1d` bars level covers legacy bars, a quotes level covers legacy quotes) that a collecting level already fetches, so nothing is fetched twice. `warnings` lists collecting levels with the same provider and kind that share symbols (those are fetched twice; a warning, not a refusal).
+
 ## 5. Response shapes
 
 Every JSON body, success or error, carries:
@@ -230,17 +275,23 @@ re-read by the scheduler on every tick (no restart needed):
 |---|---|
 | `providers` | list of `{name, adapter, interval_s, backfill_days (or null), enabled}` |
 | `allowed_domains` | hosts the fetcher may reach (empty = nothing fetched) |
-| `watchlist` | symbols to collect |
+| `watchlist` | symbols to collect (legacy flat list, shown as the list `default`) |
 | `contact` | e-mail address put in the User-Agent (env `DATAFEEDER_CONTACT` overrides) |
 
-**Who writes: the person at the CLI** (`datafeeder providers|domains|watch|contact ...`, actor `user:cli`, every change a
+Lists and levels have their own tables in `market.db` (`levels`, `lists`, `list_members`, `lists_history`), also CLI-only:
+a level is `(name, provider, kind bars|quotes, timeframe, interval_s, max_symbols, description)`; a list is `(name, level, description)`
+with members that are never deleted (removing sets `removed_at`). Nothing ships enabled: the example levels (`scan`, `frequent`,
+`hot`; "example, not a recommendation") have no interval and are adopted with `levels adopt NAME`.
+
+**Who writes: the person at the CLI** (`datafeeder providers|domains|watch|lists|levels|contact ...`, actor `user:cli`, every change a
 `settings_history` row). **There is no write API by design.** Nothing is enabled by default and there is no default interval;
 the shipped example (`cboe`) is labelled "example, not a recommendation".
 
 ## 11. How to add a symbol
 
-1. `datafeeder watch add SYMBOL...`
-2. Make sure a provider is enabled with an interval and its host is allowed (`providers enable cboe --interval S`,
+1. `datafeeder lists create NAME` / `lists add NAME SYMBOL...` / `lists set-level NAME LEVEL` (with a level that has an interval and an
+   enabled provider; see `levels examples`), or the older `datafeeder watch add SYMBOL...`
+2. Make sure a provider is enabled (`--interval` only for the legacy watchlist) and its host is allowed (`providers enable cboe --interval S`,
    `domains allow cdn-api.cboe.com`).
 3. `datafeeder collect once SYMBOL` (or wait for the next tick), then `datafeeder bars SYMBOL`, `GET /v1/bars/SYMBOL`.
 

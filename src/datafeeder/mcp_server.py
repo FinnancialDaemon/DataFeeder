@@ -1,7 +1,7 @@
 """MCP stdio server for agents that read market prices from datafeeder (`datafeeder mcp`).
 
 A thin, read-only wrapper over the REST API (docs/datafeeder_api.md): every tool is one GET route. There is no tool that
-changes anything (the REST API has no write route; providers, domains, the watchlist and tokens are CLI-only). Prices
+changes anything (the REST API has no write route; providers, domains, the watchlist, lists, levels and tokens are CLI-only). Prices
 are numbers, so the only text marked untrusted is a provider-health `detail` (no current route returns one; the
 marking is kept so a future route cannot leak it bare). The token is read once from a file, sent only in the
 Authorization header and never appears in a result or an error. stdout belongs to the protocol: no prints.
@@ -36,6 +36,9 @@ TOOLS = (
     Tool("get_quote", "/v1/quotes/{symbol}"),
     Tool("list_symbols", "/v1/symbols"),
     Tool("get_adjustments", "/v1/adjustments"),
+    Tool("list_lists", "/v1/lists"),
+    Tool("get_list", "/v1/lists/{name}"),
+    Tool("list_levels", "/v1/levels"),
     Tool("get_datafeeder_health", "/v1/health"),
 )
 BY_NAME = {t.name: t for t in TOOLS}
@@ -186,6 +189,27 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
         about 0.1 for a 1:10 reverse split), tolerance, bars_rewritten. Use it to know that bars before detected_at
         were on another scale (asof reads show the old version). Optional `symbol` and `limit` (1-5000). Returns JSON text."""
         return go("get_adjustments", query={"symbol": symbol, "limit": _limit(limit)})
+
+    @server.tool()
+    def list_lists() -> str:
+        """The user's named ticker lists (favorites, portfolios, semis, ...): name, the level it is assigned to (or null),
+        description and member count. `default` (legacy: true) is the older flat watchlist. A symbol may be in several
+        lists. Returns JSON text."""
+        return go("list_lists")
+
+    @server.tool()
+    def get_list(name: str, history: bool = False) -> str:
+        """One list: its active `symbols`, and `members` with added_at (and removed_at when `history` is true, which also
+        returns members that were removed). Unknown list is an error (not found). Returns JSON text."""
+        return go("get_list", name=name, query={"history": "true" if history else None})
+
+    @server.tool()
+    def list_levels() -> str:
+        """The collection levels (data granularities): provider, kind (bars or quotes), timeframe, interval_s, max_symbols,
+        the lists assigned to it and `symbols`, the union of those lists collected once per cycle. `collecting` says whether
+        it runs now; if not, `not_collecting_because` says why (no level interval, provider not enabled, no symbols). `warnings` lists collecting levels that fetch the same data twice. A symbol in
+        lists of different levels is collected at each level (different kind or rate). Returns JSON text."""
+        return go("list_levels")
 
     @server.tool()
     def get_datafeeder_health() -> str:

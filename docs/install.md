@@ -37,7 +37,7 @@ the run with a message and no partial change.
 | Step flag (repeatable ones marked *) | CLI call |
 |---|---|
 | `--allow-domain HOST` * | `domains allow HOST` (the real Cboe host is `cdn-api.cboe.com`) |
-| `--enable-provider NAME:SECONDS[:BACKFILL_DAYS]` * | `providers enable NAME --interval SECONDS [--backfill-days N]` |
+| `--enable-provider NAME:SECONDS[:BACKFILL_DAYS]` * | `providers enable NAME [--interval SECONDS] [--backfill-days N]` |
 | `--watch SYMBOL` * | `watch add SYMBOL` |
 | `--contact EMAIL` | `contact set EMAIL` |
 | `--token-file [PATH]`, `--token-name NAME` | `tokens create NAME --file PATH`; name default `trading`, path default `<home>/secrets/datafeeder.token`; an existing file is never overwritten (the step is skipped with a message) |

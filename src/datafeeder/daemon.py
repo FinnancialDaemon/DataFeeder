@@ -2,14 +2,14 @@
 
 Opens `market.db`, serves the read-only prices API on 127.0.0.1 and runs the scheduler in a thread. Every tick the
 scheduler re-reads the user's choices from `market.db` (enabled providers, intervals and backfill windows, domain
-allow-list, watchlist, contact), so a CLI change takes effect without a restart. Nothing is fetched until the user
+allow-list, watchlist, lists and levels, contact), so a CLI change takes effect without a restart. Nothing is fetched until the user
 enables a provider. SIGTERM/SIGINT stop the server and the scheduler cleanly.
 """
 import os
 import signal
 import threading
 
-from datafeeder import settings
+from datafeeder import lists, settings
 from datafeeder.api import FeederContext, make_server
 from datafeeder.clock import SystemClock
 from datafeeder.crawler import Scheduler
@@ -35,6 +35,9 @@ class StoreSettings:
     def watchlist(self) -> list[str]:
         return settings.stored_watch(self.store)
 
+    def levels(self) -> list[dict]:
+        return lists.runnable_levels(self.store)
+
     def fetcher(self):
         """Rebuilt only when the domain list or the contact changed."""
         if self._injected is not None:
@@ -58,7 +61,7 @@ class _SettingsFetcher:
 
 
 def _schedule_thread(cfg, store, clock, stop, poll_s, out):
-    scheduler = Scheduler(store, _SettingsFetcher(cfg), clock, cfg.providers, cfg.watchlist)
+    scheduler = Scheduler(store, _SettingsFetcher(cfg), clock, cfg.providers, cfg.watchlist, cfg.levels)
     while not stop.is_set():
         try:
             scheduler.tick()

@@ -56,7 +56,8 @@ def test_exactly_the_read_tools_are_listed():
         async with Client(mcp_server.build_server(rest_with(ok))) as client:
             return await client.list_tools()
     names = sorted(t.name for t in asyncio.run(go()).tools)
-    assert names == sorted(["get_bars", "get_many_bars", "get_quote", "list_symbols", "get_datafeeder_health", "get_adjustments"])
+    assert names == sorted(["get_bars", "get_many_bars", "get_quote", "list_symbols", "get_datafeeder_health", "get_adjustments",
+                            "list_lists", "get_list", "list_levels"])
     assert names == sorted(t.name for t in mcp_server.TOOLS)
     assert not [n for n in names if n.startswith(("add_", "set_", "delete_", "enable_", "create_", "place_", "approve", "write_"))]
 
