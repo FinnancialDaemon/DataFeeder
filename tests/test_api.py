@@ -282,3 +282,43 @@ def test_served_over_real_http_post_is_refused_and_headers_are_set(env):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_asof_returns_earlier_version_and_says_so(env):
+    env.clock.advance(hours=1)
+    t_before = "2026-11-03T12:30:00Z"                                              # after setup (12:00), before revision
+    env.store.append_bars("NVDA", "1d", [bar("2026-10-10", 999)], source="cboe")   # revised at 13:00
+    status, body = env.get("/v1/bars/NVDA?start=2026-10-10&asof=" + t_before)
+    assert status == 200 and body["point_in_time"] is True and body["asof"] == "2026-11-03T12:30:00.000000Z"
+    assert body["bars"][0]["close"] == 110 and body["bars"][0]["source"] == "unknown" and "ingest_time" in body["bars"][0]
+    _, later = env.get("/v1/bars/NVDA?start=2026-10-10&asof=2026-11-03T13:00:00Z")
+    assert later["bars"][0]["close"] == 999
+    _, plain = env.get("/v1/bars/NVDA?start=2026-10-10")
+    assert "asof" not in plain and set(plain["bars"][0]) == {"ts", "open", "high", "low", "close", "volume"}
+    status, many = env.get("/v1/bars?symbols=NVDA,SOXX&limit=1&asof=2026-11-03T12:30:00Z")
+    assert status == 200 and many["point_in_time"] is True and many["bars"]["SOXX"][0]["close"] == 51
+
+
+@pytest.mark.parametrize("asof", ["2026-11-03", "2026-11-03T12:00:00", "2026-11-03T12:00:00+02:00", "yesterday",
+                                  "2026-13-03T12:00:00Z", "2026-11-03T25:00:00Z", ""])
+def test_bad_asof_is_422(env, asof):
+    status, body = env.get(f"/v1/bars/NVDA?asof={asof}")
+    assert status == 422 and body["code"] == "invalid_field"
+    assert env.get(f"/v1/bars?symbols=NVDA&asof={asof}")[0] == 422
+
+
+def test_adjustments_route(env):
+    env.store.apply_adjustment("NVDA", "1d", [bar("2026-10-01", 25)], "cboe",
+                               {"anchor_ts": "2026-10-01", "old_close": 101.0, "new_close": 25.25, "ratio": 4.0, "tolerance": 0.005})
+    env.store.apply_adjustment("SOXX", "1d", [bar("2026-10-01", 5)], "cboe",
+                               {"anchor_ts": "2026-10-01", "old_close": 50.0, "new_close": 5.0, "ratio": 10.0, "tolerance": 0.005})
+    status, body = env.get("/v1/adjustments")
+    assert status == 200 and [e["symbol"] for e in body["adjustments"]] == ["SOXX", "NVDA"] and set(body) == {"adjustments", *ENVELOPE}
+    assert set(body["adjustments"][0]) == set(df_api.ADJUSTMENT_FIELDS) and body["adjustments"][0]["ratio"] == 10.0
+    assert [e["symbol"] for e in env.get("/v1/adjustments?symbol=nvda")[1]["adjustments"]] == ["NVDA"]
+    assert len(env.get("/v1/adjustments?limit=1")[1]["adjustments"]) == 1
+    assert env.get("/v1/adjustments?symbol=ZZZ")[1]["adjustments"] == []
+    assert env.get("/v1/adjustments?limit=0")[1]["code"] == "invalid_field"
+    assert env.get("/v1/adjustments?x=1")[1]["code"] == "unknown_parameter"
+    assert env.get("/v1/adjustments", who=None)[0] == 401
+    assert env.get("/v1/adjustments", method="POST")[0] == 405

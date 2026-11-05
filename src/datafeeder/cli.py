@@ -6,6 +6,7 @@
     providers list|enable NAME --interval SECONDS [--backfill-days N]|disable NAME
     domains list|allow HOST|deny HOST                (the fetcher's domain allow-list)
     watch list|add SYMBOL...|rm SYMBOL...            (the symbols to collect)
+    adjust-tolerance show|set FRACTION               (re-adjustment check, e.g. 0.005 = 0.5%)
     contact show|set EMAIL                           (sent in the User-Agent)
     collect once [SYMBOL...]                         (every enabled provider now; the daemon does this on a schedule)
     bars SYMBOL [--start D] [--end D] [--limit N]    stored daily bars
@@ -64,6 +65,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _domains(args, store, out)
             if cmd == "watch":
                 return _watch(args, store, out)
+            if cmd == "adjust-tolerance":
+                return _adjust_tolerance(args, store, out)
             if cmd == "contact":
                 return _contact(args, store, out)
             if cmd == "collect":
@@ -187,6 +190,25 @@ def _watch(args, store, out):
         return 0
     changed = store.set_setting(settings.WATCH_KEY, sorted(set(watched) | set(syms)), actor=ACTOR, reason=f"watch add {' '.join(syms)}")
     out(f"{', '.join(syms)}: watched" + ("" if changed else " (no change)"))
+    return 0
+
+
+def _adjust_tolerance(args, store, out):
+    if args.tol_cmd == "show":
+        stored = store.get_setting(settings.ADJUST_TOLERANCE_KEY, None)
+        value = settings.adjust_tolerance(store)
+        out(f"bars.adjust_tolerance: {value}" + ("" if stored is not None and value == stored
+                                                else f" (example default, not a recommendation; set your own)"))
+        return 0
+    try:
+        value = float(args.fraction)
+    except ValueError:
+        value = 0.0
+    if not 0 < value < 1:
+        out("error: the tolerance is a fraction between 0 and 1 (0.005 = 0.5%)")
+        return 2
+    changed = store.set_setting(settings.ADJUST_TOLERANCE_KEY, value, actor=ACTOR, reason="adjust-tolerance set")
+    out(f"bars.adjust_tolerance: {value}" + ("" if changed else " (no change)"))
     return 0
 
 
@@ -416,6 +438,10 @@ def build_parser():
     ws.add_parser("list")
     ws.add_parser("add", help="collect these symbols").add_argument("symbols", nargs="+", metavar="SYMBOL")
     ws.add_parser("rm", help="stop collecting these symbols (stored data stays)").add_argument("symbols", nargs="+", metavar="SYMBOL")
+    at = fs.add_parser("adjust-tolerance", help="relative close difference that counts as a provider re-adjustment (split)")
+    ats = at.add_subparsers(dest="tol_cmd", required=True)
+    ats.add_parser("show")
+    ats.add_parser("set").add_argument("fraction")
     ct = fs.add_parser("contact", help="the address sent in the User-Agent")
     cts = ct.add_subparsers(dest="contact_cmd", required=True)
     cts.add_parser("show")

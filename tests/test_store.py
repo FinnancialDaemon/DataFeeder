@@ -149,3 +149,59 @@ def test_the_database_is_plain_sqlite_with_the_old_bars_schema(tmp_path):
         assert db.execute("SELECT close FROM bars WHERE symbol='NVDA'").fetchone()[0] == 5.0
     finally:
         db.close()
+
+
+def _log(store):
+    return [dict(r) for r in store.db.execute("SELECT * FROM bars_log ORDER BY rowid")]
+
+
+def test_old_db_gets_bars_log_seeded_as_migrated(tmp_path):
+    path = tmp_path / "old.db"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE bars (symbol TEXT NOT NULL, timeframe TEXT NOT NULL, ts TEXT NOT NULL, open REAL NOT NULL,"
+               " high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL NOT NULL,"
+               " PRIMARY KEY (symbol, timeframe, ts))")
+    db.execute("INSERT INTO bars VALUES ('AAA','1d','2026-01-02',1,2,0.5,1.5,10)")
+    db.commit()
+    db.close()
+    s = MarketStore(path, FakeClock())
+    log = _log(s)
+    assert len(log) == 1 and log[0]["source"] == "migrated" and log[0]["ingest_time"] == "2026-01-05T14:30:00.000000Z"
+    assert s.read_bars("AAA")[0]["close"] == 1.5                                   # bars untouched
+    s.close()
+    s = MarketStore(path, FakeClock())                                             # reopening does not seed again
+    assert len(_log(s)) == 1
+    s.close()
+
+
+def test_new_db_has_empty_log_and_append_logs_new_bars(store):
+    assert _log(store) == []
+    store.append_bars("AAA", "1d", [bar("2026-01-02")], source="cboe")
+    log = _log(store)
+    assert len(log) == 1 and log[0]["source"] == "cboe" and log[0]["ingest_time"] == "2026-01-05T14:30:00.000000Z"
+
+
+def test_unchanged_refetch_logs_nothing_and_revision_appends_a_version(store):
+    store.append_bars("AAA", "1d", [bar("2026-01-02", 10)], source="cboe")
+    store.clock.advance(hours=1)
+    store.append_bars("AAA", "1d", [bar("2026-01-02", 10)], source="cboe")
+    assert len(_log(store)) == 1
+    store.clock.advance(hours=1)
+    store.append_bars("AAA", "1d", [bar("2026-01-02", 12)], source="cboe")
+    log = _log(store)
+    assert [r["close"] for r in log] == [10, 12] and log[1]["ingest_time"] == "2026-01-05T16:30:00.000000Z"
+    assert store.read_bars("AAA")[0]["close"] == 12
+
+
+def test_asof_returns_the_version_known_then(store):
+    store.append_bars("AAA", "1d", [bar("2026-01-02", 10)], source="cboe")           # 14:30
+    t1 = store.clock.now()
+    store.clock.advance(hours=2)
+    store.append_bars("AAA", "1d", [bar("2026-01-02", 12), bar("2026-01-05", 20)], source="cboe")   # 16:30
+    assert [(b["ts"], b["close"]) for b in store.read_bars_asof("AAA", "1d", t1)] == [("2026-01-02", 10)]
+    now = store.read_bars_asof("AAA", "1d", store.clock.now())
+    assert [(b["ts"], b["close"]) for b in now] == [("2026-01-02", 12), ("2026-01-05", 20)]
+    assert now[0]["source"] == "cboe" and "ingest_time" in now[0]
+    assert store.read_bars_asof("AAA", "1d", datetime(2026, 1, 1, tzinfo=timezone.utc)) == []
+    assert [b["ts"] for b in store.read_bars_asof("AAA", "1d", store.clock.now(), limit=1)] == ["2026-01-05"]
+    assert [b["ts"] for b in store.read_bars_asof("AAA", "1d", store.clock.now(), start="2026-01-05")] == ["2026-01-05"]

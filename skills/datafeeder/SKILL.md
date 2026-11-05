@@ -13,7 +13,7 @@ your own conclusions as yours.
 
 | Question | Tool |
 |---|---|
-| Bars of one symbol | `get_bars` (`symbol`, optional `start` / `end` as YYYY-MM-DD, `limit` 1-5000 = the LAST N bars) |
+| Bars of one symbol | `get_bars` (`symbol`, optional `start` / `end` as YYYY-MM-DD, `limit` 1-5000 = the LAST N bars; optional `asof` = UTC `YYYY-MM-DDTHH:MM:SSZ` for the bars as this feeder knew them then, each with `ingest_time`; use it in research to avoid look-ahead) |
 | Bars of several symbols at once | `get_many_bars` (`symbols` 1-100, same range arguments, `limit` per symbol) |
 | Last quote snapshot | `get_quote` (`symbol`) |
 | What is stored, how fresh | `list_symbols` |

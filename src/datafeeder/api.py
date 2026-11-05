@@ -20,7 +20,7 @@ import ssl
 import threading
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -29,6 +29,7 @@ from datafeeder.clock import Clock
 from datafeeder.errors import AuthError, ConfigError
 from datafeeder.fetch import SYMBOL_RE
 from datafeeder.providers import ADAPTERS, quality_of
+from datafeeder.store import fmt_time
 
 API_PREFIX = "/v1"
 PROVIDER = "datafeeder"
@@ -41,9 +42,11 @@ TIMEFRAMES = ("1d",)
 MAX_LIMIT = 5000
 MAX_BATCH_SYMBOLS = 100
 MAX_BATCH_BARS = 200_000           # rows in one batch answer; over it the caller must narrow with start/limit
-BAR_PARAMS = {"timeframe", "start", "end", "limit"}
+BAR_PARAMS = {"timeframe", "start", "end", "limit", "asof"}
 BAR_FIELDS = ("ts", "open", "high", "low", "close", "volume")
 QUOTE_FIELDS = ("symbol", "ts", "source", "price", "bid", "ask", "volume", "prev_close")
+ADJUSTMENT_FIELDS = ("symbol", "timeframe", "detected_at", "source", "anchor_ts", "old_close", "new_close", "ratio",
+                     "tolerance", "bars_rewritten")
 SYMBOL_ROW_FIELDS = ("symbol", "bars", "first_bar", "last_bar", "last_quote")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 RULE = "datafeeder request validation"
@@ -131,6 +134,7 @@ ROUTES = (        # all GET: the API has no write route
     _route("GET", f"{P}/bars", "many_bars", SCOPE),
     _route("GET", f"{P}/bars/{{symbol}}", "bars", SCOPE),
     _route("GET", f"{P}/quotes/{{symbol}}", "quote", SCOPE),
+    _route("GET", f"{P}/adjustments", "adjustments", SCOPE),
 )
 
 
@@ -160,6 +164,22 @@ def _day(query, name):
     return raw
 
 
+ASOF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|\+00:00)\Z")
+
+
+def _asof(query):
+    """`asof`: an ISO UTC instant (YYYY-MM-DDTHH:MM:SS[.ffffff]Z or +00:00), normalised to the store's time text."""
+    raw = query.get("asof")
+    if raw is None:
+        return None
+    try:
+        if not ASOF_RE.match(raw):
+            raise ValueError
+        return fmt_time(datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc))
+    except ValueError:
+        _fail(422, "invalid_field", "asof must be a UTC time as YYYY-MM-DDTHH:MM:SSZ", RULE)
+
+
 def _bar_args(query) -> dict:
     """Validated timeframe/start/end/limit of the two bars routes."""
     timeframe = query.get("timeframe", "1d")
@@ -174,11 +194,21 @@ def _bar_args(query) -> dict:
         if not raw.isdigit() or not 1 <= int(raw) <= MAX_LIMIT:
             _fail(422, "invalid_field", f"limit must be a whole number from 1 to {MAX_LIMIT}", RULE)
         limit = int(raw)
-    return {"timeframe": timeframe, "start": start, "end": end, "limit": limit}
+    return {"timeframe": timeframe, "start": start, "end": end, "limit": limit, "asof": _asof(query)}
 
 
 def _bar(row) -> dict:
-    return {k: row[k] for k in BAR_FIELDS}
+    return {k: row[k] for k in BAR_FIELDS + (("ingest_time", "source") if "ingest_time" in row else ())}
+
+
+def _read(store, symbol, a):
+    if a["asof"] is not None:
+        return store.read_bars_asof(symbol, a["timeframe"], a["asof"], a["start"], a["end"], a["limit"])
+    return store.read_bars(symbol, a["timeframe"], a["start"], a["end"], a["limit"])
+
+
+def _pit(a) -> dict:
+    return {"asof": a["asof"], "point_in_time": True} if a["asof"] is not None else {}
 
 
 class FeederApp:
@@ -305,8 +335,8 @@ class FeederApp:
         _unknown(query, BAR_PARAMS)
         symbol = _symbol(params["symbol"])
         a = _bar_args(query)
-        rows = self.ctx.store.read_bars(symbol, a["timeframe"], a["start"], a["end"], a["limit"])
-        return {"symbol": symbol, "timeframe": a["timeframe"], "bars": [_bar(r) for r in rows],
+        rows = _read(self.ctx.store, symbol, a)
+        return {"symbol": symbol, "timeframe": a["timeframe"], **_pit(a), "bars": [_bar(r) for r in rows],
                 "quality": self._quality()}
 
     def _h_many_bars(self, params, query):
@@ -321,11 +351,23 @@ class FeederApp:
         a = _bar_args(query)
         out, total = {}, 0
         for sym in symbols:
-            out[sym] = [_bar(r) for r in self.ctx.store.read_bars(sym, a["timeframe"], a["start"], a["end"], a["limit"])]
+            out[sym] = [_bar(r) for r in _read(self.ctx.store, sym, a)]
             total += len(out[sym])
             if total > MAX_BATCH_BARS:
                 _fail(422, "invalid_field", f"the answer would exceed {MAX_BATCH_BARS} bars; narrow it with start, end or limit", RULE)
-        return {"timeframe": a["timeframe"], "bars": out, "quality": self._quality()}
+        return {"timeframe": a["timeframe"], **_pit(a), "bars": out, "quality": self._quality()}
+
+    def _h_adjustments(self, params, query):
+        _unknown(query, {"symbol", "limit"})
+        symbol = _symbol(query["symbol"]) if "symbol" in query else None
+        limit = None
+        if "limit" in query:
+            raw = query["limit"]
+            if not raw.isdigit() or not 1 <= int(raw) <= MAX_LIMIT:
+                _fail(422, "invalid_field", f"limit must be a whole number from 1 to {MAX_LIMIT}", RULE)
+            limit = int(raw)
+        rows = self.ctx.store.read_adjustments(symbol, limit)
+        return {"adjustments": [{k: r[k] for k in ADJUSTMENT_FIELDS} for r in rows], "quality": "n/a"}
 
     def _h_quote(self, params, query):
         _unknown(query, set())

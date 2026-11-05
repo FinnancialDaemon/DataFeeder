@@ -88,8 +88,90 @@ def test_old_bars_are_never_rewritten_after_the_first_run(env):
     clock, store = env
     p = CboeProvider()
     collect(["AAA"], store, p, FakeFetcher({"AAA": chart(("2026-01-02", 10), ("2026-01-05", 11))}, {"AAA": QUOTE}), clock)
-    collect(["AAA"], store, p, FakeFetcher({"AAA": chart(("2026-01-02", 99), ("2026-01-05", 11))}, {"AAA": QUOTE}), clock)
+    store.set_setting("bars.adjust_tolerance", 0.05, actor="t", reason="t")         # 0.5% drift is under the tolerance: no event
+    collect(["AAA"], store, p, FakeFetcher({"AAA": chart(("2026-01-02", 10.05), ("2026-01-05", 11))}, {"AAA": QUOTE}), clock)
     assert store.read_bars("AAA")[0]["close"] == 10.0                               # only the last bar is refreshed
+    assert store.read_adjustments() == []
+
+
+# ---- re-adjustment (split) ---------------------------------------------------------------------------------------
+DAYS = [f"2025-12-{d:02d}" for d in (22, 23, 24, 26, 29, 30, 31)] + ["2026-01-02", "2026-01-05"]
+
+
+def hist(factor=1.0, extra=()):
+    return chart(*[(d, round((100 + i) / factor, 6)) for i, d in enumerate(DAYS)], *extra)
+
+
+def seeded(env, tol=None):
+    clock, store = env
+    if tol is not None:
+        store.set_setting("bars.adjust_tolerance", tol, actor="t", reason="t")
+    collect(["AAA"], store, CboeProvider(), FakeFetcher({"AAA": hist()}, {"AAA": QUOTE}), clock)
+    return clock, store
+
+
+def test_unchanged_history_is_no_event_and_no_rewrite(env):
+    clock, store = seeded(env)
+    log = len(store.db.execute("SELECT 1 FROM bars_log").fetchall())
+    rep = collect(["AAA"], store, CboeProvider(), FakeFetcher({"AAA": hist()}, {"AAA": QUOTE}), clock)
+    assert (rep.new_bars, rep.revised_bars, rep.adjustments) == (0, 0, [])
+    assert store.read_adjustments() == [] and len(store.db.execute("SELECT 1 FROM bars_log").fetchall()) == log
+
+
+def test_four_to_one_readjustment_rewrites_history_and_keeps_both_versions(env):
+    clock, store = seeded(env)
+    before = clock.now()
+    clock.advance(seconds=3600)
+    new = hist(4.0, extra=[("2026-01-06", 26)])
+    rep = collect(["AAA"], store, CboeProvider(), FakeFetcher({"AAA": new}, {"AAA": QUOTE}), clock)
+    rows = store.read_bars("AAA")
+    assert [b["close"] for b in rows[:2]] == [25.0, 25.25] and rows[-1]["ts"] == "2026-01-06"   # whole history on the new scale
+    assert rep.adjustments and rep.adjustments[0].startswith("AAA x4") and rep.new_bars == 1
+    [ev] = store.read_adjustments("AAA")
+    assert ev["ratio"] == pytest.approx(4.0) and ev["old_close"] == 100.0 and ev["new_close"] == 25.0
+    assert ev["source"] == "cboe" and ev["anchor_ts"] in DAYS and ev["bars_rewritten"] == 10 and ev["tolerance"] == 0.005
+    versions = store.db.execute("SELECT close FROM bars_log WHERE ts='2025-12-22' ORDER BY rowid").fetchall()
+    assert [r["close"] for r in versions] == [100.0, 25.0]                          # both versions logged
+    assert store.db.execute("SELECT DISTINCT source FROM bars_log WHERE close=25").fetchall()[0]["source"] == "cboe"
+    old = store.read_bars_asof("AAA", "1d", before)                                 # known before detection: old scale
+    assert old[0]["close"] == 100.0 and len(old) == 9
+    assert store.read_bars_asof("AAA", "1d", clock.now())[0]["close"] == 25.0
+    again = collect(["AAA"], store, CboeProvider(), FakeFetcher({"AAA": new}, {"AAA": QUOTE}), clock)
+    assert again.adjustments == [] and len(store.read_adjustments()) == 1          # a second run is quiet
+
+
+def test_noise_below_tolerance_is_not_an_event(env):
+    clock, store = seeded(env)
+    noisy = chart(*[(d, (100 + i) * 1.002) for i, d in enumerate(DAYS)])
+    rep = collect(["AAA"], store, CboeProvider(), FakeFetcher({"AAA": noisy}, {"AAA": QUOTE}), clock)
+    assert rep.adjustments == [] and store.read_adjustments() == []
+    assert store.read_bars("AAA")[0]["close"] == 100.0                              # old bars untouched
+
+
+def test_tolerance_setting_is_respected(env):
+    clock, store = seeded(env, tol=0.001)
+    noisy = chart(*[(d, (100 + i) * 1.002) for i, d in enumerate(DAYS)])
+    rep = collect(["AAA"], store, CboeProvider(), FakeFetcher({"AAA": noisy}, {"AAA": QUOTE}), clock)
+    assert len(rep.adjustments) == 1 and store.read_adjustments()[0]["tolerance"] == 0.001
+
+
+def test_bad_tolerance_setting_falls_back_to_the_example(env):
+    _, store = env
+    from datafeeder import settings
+    assert settings.adjust_tolerance(store) == settings.EXAMPLE_ADJUST_TOLERANCE
+    store.set_setting("bars.adjust_tolerance", "x", actor="t", reason="t")
+    assert settings.adjust_tolerance(store) == settings.EXAMPLE_ADJUST_TOLERANCE
+
+
+def test_payload_with_no_overlap_skips_the_check(env):
+    clock, store = seeded(env)
+    window = chart(("2026-01-05", 90), ("2026-01-06", 91))                          # only the last bar and newer
+    rep = collect(["AAA"], store, CboeProvider(), FakeFetcher({"AAA": window}, {"AAA": QUOTE}), clock)
+    assert rep.adjustments == [] and store.read_adjustments() == []
+    assert store.read_bars("AAA")[0]["close"] == 100.0 and store.last_bar_ts("AAA") == "2026-01-06"
+    disjoint = chart(("2026-02-01", 5), ("2026-02-02", 6))
+    rep = collect(["AAA"], store, CboeProvider(), FakeFetcher({"AAA": disjoint}, {"AAA": QUOTE}), clock)
+    assert rep.adjustments == [] and store.read_bars("AAA")[0]["close"] == 100.0
 
 
 def test_one_failing_symbol_never_stops_the_run(env):

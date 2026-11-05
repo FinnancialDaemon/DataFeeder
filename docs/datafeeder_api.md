@@ -53,6 +53,7 @@ Tokens from another system (`nf_...` NewsFeeder, `tk_...` trading) are not recog
 - Dates (`start`, `end`): exactly `YYYY-MM-DD` and a real calendar date; both inclusive; `start` after `end` is 422.
 - `timeframe`: only `1d`; anything else is 422 (the parameter is optional, default `1d`).
 - `limit`: whole number 1 to **5000**, optional (no default); when given, the response holds the **last N** bars of the range.
+- `asof` (bars routes only): optional ISO UTC instant `YYYY-MM-DDTHH:MM:SS[.ffffff]Z` (or `+00:00`); anything else (date only, other offset, no zone) is 422 `invalid_field`. Absent = current behaviour, unchanged. See the point-in-time notes under `GET /v1/bars/{symbol}`.
 - Any unexpected server error: **500** `internal_error`, reason "internal error", no detail.
 
 ## 4. Routes
@@ -67,6 +68,25 @@ No parameters (a query string is ignored). Response:
 
 `providers` = number of providers with a health row (one that has run at least once), `failing` = how many are not ok. No
 symbol, provider name or error text.
+
+### GET /v1/adjustments
+
+Parameters: `symbol` (optional), `limit` (optional, 1-5000, the newest N). Re-adjustments the collector detected, newest first.
+Cboe daily bars are split-adjusted and Cboe rewrites the whole history after a split; the collector compares a few stored
+anchor closes with the provider's current figures and, when one differs by more than the `bars.adjust_tolerance` setting,
+rewrites the symbol's history (old versions stay in the point-in-time log, readable with `asof`):
+
+```json
+{"adjustments": [{"symbol": "NVDA", "timeframe": "1d", "detected_at": "2026-11-05T14:30:00.000000Z", "source": "cboe",
+  "anchor_ts": "2026-01-02", "old_close": 100.0, "new_close": 25.0, "ratio": 4.0, "tolerance": 0.005, "bars_rewritten": 252}]}
+```
+
+`ratio` = old close / new close at the anchor date: about 4.0 for a 4:1 split, about 0.1 for a 1:10 reverse split.
+`bars_rewritten` counts bars whose values changed (new bars included). Bars dated before `detected_at` that you read earlier
+were on the old scale. The check only runs when the provider's payload overlaps stored bars; a provider that returns only a
+window (since-limited) is skipped, so no event is recorded for it. Ordinary same-day revisions of the last bar are not events.
+The tolerance is set by the person at the CLI (`datafeeder adjust-tolerance set 0.005`); until then an example default of
+0.005 (0.5%, "example, not a recommendation") is used.
 
 ### GET /v1/symbols
 
@@ -86,6 +106,7 @@ provider's time text as stored.
 | `timeframe` | `1d` | optional, default `1d` |
 | `start`, `end` | `YYYY-MM-DD` | optional, inclusive bounds on `ts` |
 | `limit` | int 1-5000 | optional; returns the LAST N bars of the range |
+| `asof` | UTC instant | optional; point-in-time view (below) |
 
 ```json
 {"symbol": "NVDA", "timeframe": "1d", "bars": [{"ts": "2026-11-02", "open": 207.57, "high": 209.98, "low": 201.66, "close": 202.06, "volume": 119272174.0}]}
@@ -94,12 +115,21 @@ provider's time text as stored.
 Bars are ascending by `ts`, which is the stored text (the ISO date for `1d`). A symbol with no bars is **200** with
 `"bars": []` (check `/v1/symbols`). With no `limit`, every stored bar in the range is returned.
 
+**Point-in-time (`asof`).** Every stored version of a bar is kept in an append-only log (`bars_log`: `ts` = event time,
+`ingest_time` = when this feeder first stored that version, `source` = provider). With `asof=T` each `ts` returns the latest
+version with `ingest_time <= T`; bars first stored after `T` are absent. The response then also carries `"asof"` (the
+normalised instant) and `"point_in_time": true`, and each bar has `ingest_time` and `source`. Without `asof` the response
+is exactly as before (current values, no extra fields). A version is logged only when the bar is new or its OHLCV changed.
+Rows of a database that predates the log are seeded once with `source: "migrated"` and `ingest_time` = the migration time,
+so their true first-seen time is unknown: an `asof` earlier than the migration returns nothing for them (history is not
+fabricated). `asof` only filters the log; it is a read, and no route writes.
+
 ### GET /v1/bars (batch)
 
 | Parameter | Type | Rule |
 |---|---|---|
 | `symbols` | comma list | required, 1 to **100** symbols, each valid; an empty entry (`A,,B`) is 422; duplicates are collapsed |
-| `timeframe`, `start`, `end`, `limit` | as above | `limit` applies **per symbol** |
+| `timeframe`, `start`, `end`, `limit`, `asof` | as above | `limit` applies **per symbol** |
 
 ```json
 {"timeframe": "1d", "bars": {"NVDA": [{"ts": "...", "open": 0, "high": 0, "low": 0, "close": 0, "volume": 0}], "ZZZ": []}}
@@ -172,6 +202,7 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/symbols"
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/bars/NVDA?limit=60"
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/bars/NVDA?start=2026-01-01&end=2026-03-31"
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/bars?symbols=NVDA,SOXX,SPY&limit=250"
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/bars/NVDA?limit=5&asof=2026-11-03T12:00:00Z"   # point-in-time
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/quotes/NVDA"
 
 # refusals

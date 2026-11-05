@@ -32,10 +32,11 @@ agent learns how to read the results.
 
 | Tool | REST route | Arguments |
 |---|---|---|
-| `get_bars` | `GET /v1/bars/{symbol}` | `symbol`, `timeframe` (`1d`), `start`, `end` (YYYY-MM-DD), `limit` 1-5000 (last N) |
-| `get_many_bars` | `GET /v1/bars` | `symbols` (list of 1-100), same range arguments; `limit` is per symbol |
+| `get_bars` | `GET /v1/bars/{symbol}` | `symbol`, `timeframe` (`1d`), `start`, `end` (YYYY-MM-DD), `limit` 1-5000 (last N), `asof` (UTC `YYYY-MM-DDTHH:MM:SSZ`, point-in-time view) |
+| `get_many_bars` | `GET /v1/bars` | `symbols` (list of 1-100), same range arguments incl. `asof`; `limit` is per symbol |
 | `get_quote` | `GET /v1/quotes/{symbol}` | `symbol` |
 | `list_symbols` | `GET /v1/symbols` | none |
+| `get_adjustments` | `GET /v1/adjustments` | `symbol` (optional), `limit` 1-5000 |
 | `get_datafeeder_health` | `GET /v1/health` | none |
 
 A test checks that every REST route has a tool or a written reason in `NOT_EXPOSED` (currently none is hidden), so a new

@@ -35,6 +35,7 @@ TOOLS = (
     Tool("get_many_bars", "/v1/bars"),
     Tool("get_quote", "/v1/quotes/{symbol}"),
     Tool("list_symbols", "/v1/symbols"),
+    Tool("get_adjustments", "/v1/adjustments"),
     Tool("get_datafeeder_health", "/v1/health"),
 )
 BY_NAME = {t.name: t for t in TOOLS}
@@ -113,6 +114,17 @@ def _day(value, name):
     return value
 
 
+ASOF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|\+00:00)\Z")
+
+
+def _asof(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not ASOF_RE.match(value):
+        raise _tool_error("asof must be a UTC time as YYYY-MM-DDTHH:MM:SSZ")
+    return value
+
+
 def _path(template, **parts):
     return template.format(**{k: quote(str(v), safe="") for k, v in parts.items()})
 
@@ -132,24 +144,28 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
 
     @server.tool()
     def get_bars(symbol: str, timeframe: Literal["1d"] = "1d", start: str | None = None, end: str | None = None,
-                 limit: int | None = None) -> str:
+                 limit: int | None = None, asof: str | None = None) -> str:
         """Stored bars of one symbol (e.g. NVDA), oldest first: ts (ISO date for 1d), open, high, low, close, volume.
         `start` and `end` are inclusive dates YYYY-MM-DD. With `limit` (1-5000) you get the LAST `limit` bars of the
-        range. Only timeframe 1d exists. An unknown symbol gives an empty list. Returns JSON text."""
+        range. With `asof` (UTC time YYYY-MM-DDTHH:MM:SSZ) you get the point-in-time view: the latest version of each bar
+        this feeder had stored by then, with its `ingest_time` and `source`; bars first stored later are absent. Only
+        timeframe 1d exists. An unknown symbol gives an empty list. Returns JSON text."""
         return go("get_bars", symbol=symbol, query={"timeframe": timeframe, "start": _day(start, "start"),
-                                                    "end": _day(end, "end"), "limit": _limit(limit)})
+                                                    "end": _day(end, "end"), "limit": _limit(limit),
+                                                    "asof": _asof(asof)})
 
     @server.tool()
     def get_many_bars(symbols: list[str], timeframe: Literal["1d"] = "1d", start: str | None = None,
-                      end: str | None = None, limit: int | None = None) -> str:
+                      end: str | None = None, limit: int | None = None, asof: str | None = None) -> str:
         """Bars of 1-100 symbols in one call: {"bars": {"NVDA": [...], "SOXX": [...]}}; same range rules as get_bars
-        (`limit` applies per symbol). A symbol with nothing stored maps to an empty list. Returns JSON text."""
+        (`limit` applies per symbol; `asof` as in get_bars). A symbol with nothing stored maps to an empty list. Returns JSON text."""
         if not isinstance(symbols, list) or not 1 <= len(symbols) <= MAX_SYMBOLS or not all(isinstance(s, str) and s.strip() for s in symbols):
             raise _tool_error(f"symbols must be a list of 1 to {MAX_SYMBOLS} non-empty symbols")
         if any("," in s for s in symbols):
             raise _tool_error("each symbol is one entry: no commas inside a symbol")
         return go("get_many_bars", query={"symbols": ",".join(s.strip() for s in symbols), "timeframe": timeframe,
-                                          "start": _day(start, "start"), "end": _day(end, "end"), "limit": _limit(limit)})
+                                          "start": _day(start, "start"), "end": _day(end, "end"), "limit": _limit(limit),
+                                          "asof": _asof(asof)})
 
     @server.tool()
     def get_quote(symbol: str) -> str:
@@ -162,6 +178,14 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
         """Every symbol with stored data: number of daily bars, first and last bar date, last quote time. Use it to see
         what is covered and how fresh it is. Returns JSON text."""
         return go("list_symbols")
+
+    @server.tool()
+    def get_adjustments(symbol: str | None = None, limit: int | None = None) -> str:
+        """Re-adjustments the feeder detected (a split makes the provider rewrite a symbol's whole history), newest
+        first: symbol, detected_at, anchor_ts, old_close, new_close, ratio (old/new close: about 4.0 for a 4:1 split,
+        about 0.1 for a 1:10 reverse split), tolerance, bars_rewritten. Use it to know that bars before detected_at
+        were on another scale (asof reads show the old version). Optional `symbol` and `limit` (1-5000). Returns JSON text."""
+        return go("get_adjustments", query={"symbol": symbol, "limit": _limit(limit)})
 
     @server.tool()
     def get_datafeeder_health() -> str:

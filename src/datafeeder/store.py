@@ -40,6 +40,21 @@ CREATE TABLE IF NOT EXISTS settings_history (
     key TEXT NOT NULL, old_value TEXT, new_value TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS quotes_symbol_ts ON quotes (symbol, ts);
+-- Point-in-time log of bars: append-only, one row per version of a bar (ts = event time, ingest_time = when this feeder
+-- first stored that version). `bars` stays the current view; the log keeps first-seen values and revisions.
+CREATE TABLE IF NOT EXISTS bars_log (
+    symbol TEXT NOT NULL, timeframe TEXT NOT NULL, ts TEXT NOT NULL, ingest_time TEXT NOT NULL, source TEXT NOT NULL,
+    open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bars_log_key ON bars_log (symbol, timeframe, ts, ingest_time);
+-- Re-adjustments the collector detected (a split makes the provider rewrite the whole history). ratio = old close / new
+-- close at the anchor date: about 4.0 for a 4:1 split, about 0.1 for a 1:10 reverse split.
+CREATE TABLE IF NOT EXISTS adjustment_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, timeframe TEXT NOT NULL, detected_at TEXT NOT NULL,
+    source TEXT NOT NULL, anchor_ts TEXT NOT NULL, old_close REAL NOT NULL, new_close REAL NOT NULL, ratio REAL NOT NULL,
+    tolerance REAL NOT NULL, bars_rewritten INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS adjustment_events_symbol ON adjustment_events (symbol, detected_at);
 """
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 DETAIL_MAX = 300
@@ -66,7 +81,16 @@ class MarketStore:
         self.db = sqlite3.connect(str(path), check_same_thread=False, timeout=15.0)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
+        had_log = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bars_log'").fetchone()
         self.db.executescript(SCHEMA)
+        if not had_log:
+            # An older file: its bars have no history. Seed one row per current bar, honestly marked 'migrated' with the
+            # migration time as ingest_time (the real first-seen time is unknown). A new empty file seeds nothing.
+            with self.db:
+                self.db.execute(
+                    "INSERT INTO bars_log (symbol, timeframe, ts, ingest_time, source, open, high, low, close, volume)"
+                    " SELECT symbol, timeframe, ts, ?, 'migrated', open, high, low, close, volume FROM bars",
+                    (fmt_time(self.clock.now()),))
 
     def close(self) -> None:
         with self._lock:
@@ -79,14 +103,84 @@ class MarketStore:
         self.close()
 
     # bars ---------------------------------------------------------------------------------------------------
-    def append_bars(self, symbol: str, timeframe: str, bars: list[dict]) -> int:
-        """Insert bars; an existing (symbol, timeframe, ts) is replaced (a vendor may revise the last bar). Returns rows given."""
-        rows = [(symbol, timeframe, str(b["ts"]), float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"]),
-                 float(b["volume"])) for b in bars]
+    def append_bars(self, symbol: str, timeframe: str, bars: list[dict], source: str = "unknown") -> int:
+        """Insert bars; an existing (symbol, timeframe, ts) is replaced (a vendor may revise the last bar). Returns rows given.
+        In the same transaction each bar that is new or whose OHLCV differs from its latest logged version is appended to
+        `bars_log` (ingest_time = now, source = the provider); an unchanged refetch logs nothing."""
+        rows = self._rows(symbol, timeframe, bars)
+        stamp = fmt_time(self.clock.now())
         with self._lock, self.db:
-            self.db.executemany(
-                "INSERT OR REPLACE INTO bars (symbol, timeframe, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)", rows)
+            self._write_bars(rows, stamp, source)
         return len(rows)
+
+    @staticmethod
+    def _rows(symbol, timeframe, bars):
+        return [(symbol, timeframe, str(b["ts"]), float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"]),
+                 float(b["volume"])) for b in bars]
+
+    def _write_bars(self, rows, stamp, source) -> int:
+        """Replace the current rows and log each changed version (caller holds the lock and the transaction). Returns
+        how many bars were logged (new or changed)."""
+        self.db.executemany(
+            "INSERT OR REPLACE INTO bars (symbol, timeframe, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)", rows)
+        logged = 0
+        for r in rows:
+            last = self.db.execute(
+                "SELECT open, high, low, close, volume FROM bars_log WHERE symbol=? AND timeframe=? AND ts=?"
+                " ORDER BY ingest_time DESC, rowid DESC LIMIT 1", r[:3]).fetchone()
+            if last is None or tuple(last) != r[3:]:
+                self.db.execute(
+                    "INSERT INTO bars_log (symbol, timeframe, ts, ingest_time, source, open, high, low, close, volume)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)", (*r[:3], stamp, source, *r[3:]))
+                logged += 1
+        return logged
+
+    def apply_adjustment(self, symbol: str, timeframe: str, bars: list[dict], source: str, event: dict) -> int:
+        """One transaction: rewrite `bars` (the provider's re-adjusted history) and record the event (anchor_ts,
+        old_close, new_close, ratio, tolerance). Every changed bar is appended to `bars_log`, so the old and the new
+        scale both stay readable point-in-time. Returns the number of bars whose values changed."""
+        rows = self._rows(symbol, timeframe, bars)
+        stamp = fmt_time(self.clock.now())
+        with self._lock, self.db:
+            changed = self._write_bars(rows, stamp, source)
+            self.db.execute(
+                "INSERT INTO adjustment_events (symbol, timeframe, detected_at, source, anchor_ts, old_close, new_close, ratio,"
+                " tolerance, bars_rewritten) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (symbol, timeframe, stamp, source, event["anchor_ts"], event["old_close"], event["new_close"],
+                 event["ratio"], event["tolerance"], changed))
+        return changed
+
+    def read_adjustments(self, symbol: str | None = None, limit: int | None = None) -> list[dict]:
+        """Detected re-adjustments, newest first; optionally one symbol and the last `limit` events."""
+        sql, args = "SELECT * FROM adjustment_events", []
+        if symbol:
+            sql += " WHERE symbol=?"
+            args.append(symbol)
+        sql += " ORDER BY detected_at DESC, id DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(int(limit))
+        with self._lock:
+            return [dict(r) for r in self.db.execute(sql, args).fetchall()]
+
+    def read_bars_asof(self, symbol: str, timeframe: str, asof, start: str | None = None, end: str | None = None,
+                       limit: int | None = None) -> list[dict]:
+        """Point-in-time read: per `ts` the latest logged version with ingest_time <= asof (a datetime or the text
+        fmt_time gives). Rows carry the bar fields plus `ingest_time` and `source`. Bars with no logged version that early
+        are absent. Same range and limit rules as read_bars."""
+        asof = fmt_time(asof) if isinstance(asof, datetime) else asof
+        sql = ("SELECT l.ts, l.open, l.high, l.low, l.close, l.volume, l.ingest_time, l.source FROM bars_log l"
+               " WHERE l.symbol=? AND l.timeframe=? AND l.ts>=? AND l.ts<=? AND l.rowid = (SELECT m.rowid FROM bars_log m"
+               " WHERE m.symbol=l.symbol AND m.timeframe=l.timeframe AND m.ts=l.ts AND m.ingest_time<=?"
+               " ORDER BY m.ingest_time DESC, m.rowid DESC LIMIT 1)")
+        args = [symbol, timeframe, start or "", end or "￿", asof]
+        if limit is None:
+            sql += " ORDER BY l.ts"
+        else:
+            sql = f"SELECT * FROM ({sql} ORDER BY l.ts DESC LIMIT ?) ORDER BY ts"
+            args.append(int(limit))
+        with self._lock:
+            return [dict(r) for r in self.db.execute(sql, args).fetchall()]
 
     def read_bars(self, symbol: str, timeframe: str = "1d", start: str | None = None, end: str | None = None,
                   limit: int | None = None) -> list[dict]:

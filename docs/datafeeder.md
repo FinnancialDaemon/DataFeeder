@@ -38,6 +38,25 @@ the scheduler, the API, the tokens and the MCP server are new (modelled on NewsF
   the old series store**, so an existing `series/market.db` opens as is (a test opens one with a `news` table and leaves it
   alone). `ts` of a daily bar is the ISO date as the provider gave it. Writes are `INSERT OR REPLACE`, so the same fetch can
   repeat and a revision of the last bar replaces it.
+- `bars_log (symbol, timeframe, ts, ingest_time, source, open, high, low, close, volume)`, append-only, index on
+  `(symbol, timeframe, ts, ingest_time)`: the point-in-time record (`ts` = event time, `ingest_time` = when this feeder
+  first stored that version, from the Clock). `append_bars` writes it in the same transaction as `bars`, only when the bar
+  is new or its OHLCV differs from the latest logged version, so unchanged refetches add nothing and a vendor revision adds
+  a second version. `read_bars_asof` / REST `asof=` return, per `ts`, the latest version with `ingest_time <= asof`.
+  `bars` stays the current view (layout unchanged). Migration: the table is created on open (`IF NOT EXISTS`); when the file
+  had no `bars_log` yet, each existing bar is seeded once with `source='migrated'` and `ingest_time` = the migration time.
+  That is the honest choice: the real first-seen time of old bars is unknown and is not invented, so an `asof` earlier than
+  the migration sees nothing of them. Only bars stored by this version onward have true first-seen times.
+- `adjustment_events (id, symbol, timeframe, detected_at, source, anchor_ts, old_close, new_close, ratio, tolerance,
+  bars_rewritten)`: new table (`IF NOT EXISTS`), read-only over `GET /v1/adjustments`. Cboe bars are split-adjusted and Cboe
+  rewrites the whole history after a split, while the collector fetches from the last stored bar. So on an incremental run the
+  collector parses the full payload, compares the closes of up to three stored anchor bars (oldest, middle, newest before the
+  last bar) that the payload also contains, and when one differs by more than the setting `bars.adjust_tolerance` it rewrites
+  the stored history from the payload (from the oldest stored date on) in one transaction, logs every changed bar to
+  `bars_log` (source = provider) and records an event; `ratio` = old/new close (4.0 for a 4:1 split). No overlap (a
+  since-limited provider) means no check. The tolerance is user state in `market.db` (`datafeeder adjust-tolerance show|set`,
+  with history); until set, the labelled example 0.005 is used. Limit: a split exactly on a day when only one bar is stored,
+  or stored bars older than a provider's window, cannot be checked or repaired. Intraday revision of the last bar is never an event.
 - `quotes (symbol, ts, source, price, bid, ask, volume, prev_close)` primary key `(symbol, ts, source)`: old layout. `ts` is the
   provider's own time text (Cboe gives the exchange's local time with no zone); when the provider gives none, the
   collection time is used. `source` is the provider adapter name and decides the `quality` of a quote.

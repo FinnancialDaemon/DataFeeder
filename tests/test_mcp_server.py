@@ -56,7 +56,7 @@ def test_exactly_the_read_tools_are_listed():
         async with Client(mcp_server.build_server(rest_with(ok))) as client:
             return await client.list_tools()
     names = sorted(t.name for t in asyncio.run(go()).tools)
-    assert names == sorted(["get_bars", "get_many_bars", "get_quote", "list_symbols", "get_datafeeder_health"])
+    assert names == sorted(["get_bars", "get_many_bars", "get_quote", "list_symbols", "get_datafeeder_health", "get_adjustments"])
     assert names == sorted(t.name for t in mcp_server.TOOLS)
     assert not [n for n in names if n.startswith(("add_", "set_", "delete_", "enable_", "create_", "place_", "approve", "write_"))]
 
@@ -274,3 +274,14 @@ def test_real_stdio_subprocess_serves_the_tools(live, tmp_path):
     assert names == sorted(t.name for t in mcp_server.TOOLS)
     assert not bars.is_error and json.loads(bars.content[0].text)["bars"][0]["ts"] == "2026-10-05"
     assert bad.is_error and token not in bad.content[0].text and token not in bars.content[0].text
+
+
+def test_get_adjustments_is_one_get_route():
+    seen = {}
+
+    def handler(request):
+        seen["path"], seen["params"] = request.url.path, dict(request.url.params)
+        return httpx.Response(200, json={"adjustments": [], "quality": "n/a"})
+    call(rest_with(handler), "get_adjustments", {"symbol": "NVDA", "limit": 5})
+    assert seen == {"path": "/v1/adjustments", "params": {"symbol": "NVDA", "limit": "5"}}
+    assert error(rest_with(handler), "get_adjustments", {"limit": 0})

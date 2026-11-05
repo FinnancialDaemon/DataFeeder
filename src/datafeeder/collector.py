@@ -3,6 +3,9 @@
 Ported from the trading system's `collect` without the news and filings steps. One failing symbol (or one failing step
 of a symbol) never stops the run; the report lists what failed so the caller can show it.
 
+Re-adjustment: when the payload overlaps stored bars and a few anchor closes differ by more than the
+`bars.adjust_tolerance` setting, the whole stored history is rewritten from the payload (see `_bars`).
+
 Incremental rule: the first run for a symbol fetches from `backfill_days` ago (or everything the provider returns when
 `backfill_days` is None); later runs fetch from the last stored bar's date INCLUSIVE, so a bar stored mid-session is
 fetched again and revised by the provider's final numbers (`INSERT OR REPLACE`).
@@ -12,6 +15,7 @@ from datetime import timedelta
 
 from datafeeder.errors import FeedError
 from datafeeder.fetch import check_symbol
+from datafeeder import settings
 from datafeeder.store import MarketStore
 
 TIMEFRAME = "1d"
@@ -22,6 +26,7 @@ class Report:
     provider: str = ""
     new_bars: int = 0
     revised_bars: int = 0
+    adjustments: list[str] = field(default_factory=list)   # symbols whose history the provider re-adjusted
     quotes: int = 0
     symbols_ok: int = 0
     symbols_failed: int = 0
@@ -38,6 +43,7 @@ class Report:
 
     def summary(self) -> str:
         return (f"{self.new_bars} new bars, {self.revised_bars} revised, {self.quotes} quotes"
+                + (f"; re-adjusted: {', '.join(self.adjustments)}" if self.adjustments else "")
                 + (f"; {len(self.errors)} errors: {self.errors[0][:200]}" if self.errors else ""))
 
 
@@ -67,18 +73,59 @@ def collect(symbols, store: MarketStore, provider, fetcher, clock, *, backfill_d
     return report
 
 
+def _find_readjustment(stored: list[dict], fetched: dict, tolerance: float) -> dict | None:
+    """Compare a few stored bars (oldest, middle, newest) with the same dates in the fetched payload. Returns the
+    anchor with the largest relative close difference when it exceeds `tolerance`, else None (also None when no
+    anchor date is in the payload: a since-limited provider gives no evidence either way)."""
+    stored = [b for b in stored if b["ts"] in fetched]      # only dates both sides have
+    if not stored:
+        return None
+    picks = {stored[0]["ts"], stored[len(stored) // 2]["ts"], stored[-1]["ts"]}
+    worst = None
+    for b in stored:
+        new = fetched[b["ts"]]
+        if b["ts"] not in picks or not b["close"] or not new["close"]:
+            continue
+        diff = abs(new["close"] - b["close"]) / abs(b["close"])
+        if diff > tolerance and (worst is None or diff > worst[0]):
+            worst = (diff, b, new)
+    if worst is None:
+        return None
+    _, old, new = worst
+    return {"anchor_ts": old["ts"], "old_close": old["close"], "new_close": new["close"],
+            "ratio": old["close"] / new["close"], "tolerance": tolerance}
+
+
 def _bars(sym, store, provider, fetcher, start, report) -> None:
     last = store.last_bar_ts(sym, TIMEFRAME)
-    since = last or start
-    bars = provider.parse_bars(fetcher.fetch(provider.bars_request(sym, TIMEFRAME)).text, since)
-    if last is not None:
-        previous = {b["ts"]: b for b in store.read_bars(sym, TIMEFRAME, start=last, end=last)}
-        for b in bars:
-            old = previous.get(b["ts"])
-            if old is not None and any(old[k] != b[k] for k in ("open", "high", "low", "close", "volume")):
-                report.revised_bars += 1
-    report.new_bars += sum(1 for b in bars if last is None or b["ts"] > last)
-    store.append_bars(sym, TIMEFRAME, bars)
+    text = fetcher.fetch(provider.bars_request(sym, TIMEFRAME)).text
+    if last is None:
+        bars = provider.parse_bars(text, start)
+        report.new_bars += len(bars)
+        store.append_bars(sym, TIMEFRAME, bars, source=provider.name)
+        return
+    full = provider.parse_bars(text, None)
+    bars = [b for b in full if b["ts"] >= last]
+    # Re-adjustment check: only bars strictly before `last` (the last bar is legitimately revised while the day is
+    # open) and only dates the payload also contains. A payload that is only a window has no overlap and is skipped.
+    stored = store.read_bars(sym, TIMEFRAME, end=last)
+    stored = [b for b in stored if b["ts"] < last]
+    event = _find_readjustment(stored, {b["ts"]: b for b in full}, settings.adjust_tolerance(store))
+    if event is not None:
+        oldest = stored[0]["ts"]
+        rewrite = [b for b in full if b["ts"] >= oldest]       # keeps the window the user's backfill chose
+        changed = store.apply_adjustment(sym, TIMEFRAME, rewrite, provider.name, event)
+        report.new_bars += sum(1 for b in bars if b["ts"] > last)
+        report.revised_bars += max(0, changed - sum(1 for b in bars if b["ts"] > last))
+        report.adjustments.append(f"{sym} x{event['ratio']:.4g}")
+        return
+    previous = {b["ts"]: b for b in store.read_bars(sym, TIMEFRAME, start=last, end=last)}
+    for b in bars:
+        old = previous.get(b["ts"])
+        if old is not None and any(old[k] != b[k] for k in ("open", "high", "low", "close", "volume")):
+            report.revised_bars += 1
+    report.new_bars += sum(1 for b in bars if b["ts"] > last)
+    store.append_bars(sym, TIMEFRAME, bars, source=provider.name)
 
 
 def _quote(sym, store, provider, fetcher, now, report) -> None:

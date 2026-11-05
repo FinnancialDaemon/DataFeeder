@@ -220,3 +220,11 @@ def test_settings_changes_are_in_the_history_table(inst):
     rows = con.execute("SELECT actor, reason, key FROM settings_history ORDER BY id").fetchall()
     con.close()
     assert rows == [("user:cli", "domains allow cdn-api.cboe.com", "allowed_domains"), ("user:cli", "watch add NVDA", "watchlist")]
+
+
+def test_adjust_tolerance_show_set(inst):
+    assert "example default" in cli(inst, "adjust-tolerance", "show")[1]
+    assert cli(inst, "adjust-tolerance", "set", "2")[0] == 2 and cli(inst, "adjust-tolerance", "set", "abc")[0] == 2
+    assert cli(inst, "adjust-tolerance", "set", "0.01")[0] == 0
+    out = cli(inst, "adjust-tolerance", "show")[1]
+    assert "0.01" in out and "example" not in out
