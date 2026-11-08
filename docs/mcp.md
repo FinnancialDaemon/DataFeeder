@@ -40,7 +40,12 @@ agent learns how to read the results.
 | `list_lists` | `GET /v1/lists` | none |
 | `get_list` | `GET /v1/lists/{name}` | `name`, `history` (bool: also removed members) |
 | `list_levels` | `GET /v1/levels` | none |
+| `list_futures` | `GET /v1/futures` | none (instruments, collected contracts, today's front, roll days, schedule) |
 | `get_datafeeder_health` | `GET /v1/health` | none |
+
+Symbols accept stock tickers and futures: `ES:FUT:2026-12` (a stored raw contract) and `ES:FUT:front` (resolved on read to the current front
+contract; the reply's `resolved_symbol` says which; refused with `front_unresolved` until the person sets roll days at the CLI). The colons are
+percent-encoded in the path by the tool. Futures data has `quality` `unofficial` or `delayed`, never real time.
 
 A test checks that every REST route has a tool or a written reason in `NOT_EXPOSED` (currently none is hidden), so a new
 route cannot appear unnoticed.

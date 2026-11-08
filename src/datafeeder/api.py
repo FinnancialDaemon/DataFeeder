@@ -22,8 +22,9 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+from datafeeder import futures as futures_mod
 from datafeeder import lists as lists_mod
 from datafeeder.auth import AuthStore
 from datafeeder.clock import Clock
@@ -139,7 +140,19 @@ ROUTES = (        # all GET: the API has no write route
     _route("GET", f"{P}/lists", "lists", SCOPE),
     _route("GET", f"{P}/lists/{{name}}", "list_one", SCOPE),
     _route("GET", f"{P}/levels", "levels", SCOPE),
+    _route("GET", f"{P}/futures", "futures", SCOPE),
 )
+QUALITY_RANK = {"realtime": 0, "n/a": 1, "delayed": 2, "unofficial": 3}     # worst wins when one answer mixes sources
+
+
+def _futures_quality(q: str) -> str:
+    """A futures answer is never better than `delayed`, whatever the provider declares (no real time, no execution grade);
+    an unknown provider or `n/a` counts as `unofficial`."""
+    return q if q in ("delayed", "unofficial") else "delayed" if q == "realtime" else "unofficial"
+
+
+def _worst(qualities) -> str:
+    return max(qualities, key=lambda q: QUALITY_RANK.get(q, QUALITY_RANK["unofficial"]), default="n/a")
 
 
 def _unknown(query, allowed):
@@ -149,9 +162,14 @@ def _unknown(query, allowed):
 
 
 def _symbol(value: str) -> str:
+    """A stock symbol (unchanged rule) or a futures symbol: ROOT:FUT:YYYY-MM (a raw contract) or ROOT:FUT:front (alias)."""
     symbol = value.strip().upper()
+    future = futures_mod.normalize(value)
+    if future is not None:
+        return future
     if not SYMBOL_RE.match(symbol):
-        _fail(422, "invalid_field", "symbol must be 1-10 characters: a letter, then letters, digits, '.' or '-'", RULE)
+        _fail(422, "invalid_field", "symbol must be 1-10 characters: a letter, then letters, digits, '.' or '-' "
+              "(or a futures symbol: ROOT:FUT:YYYY-MM or ROOT:FUT:front)", RULE)
     return symbol
 
 
@@ -256,7 +274,7 @@ class FeederApp:
             m = route.pattern.match(path)
             if m:
                 if route.method == method:
-                    return route, m.groupdict()
+                    return route, {k: unquote(v) for k, v in m.groupdict().items()}
                 allowed.append(route.method)
         if allowed:
             _fail(405, "method_not_allowed", f"{method} is not allowed here (the datafeeder API is read-only)",
@@ -329,6 +347,37 @@ class FeederApp:
                 qualities.add(quality_of(adapter))
         return "delayed" if "delayed" in qualities else "n/a"
 
+    def _future_quality(self, stored: str) -> str:
+        """Quality of a futures symbol's data: its provider's, never better than `unofficial` when the provider is unknown."""
+        store = self.ctx.store
+        sources = [s for s in (store.last_bar_source(stored, "1d"), (store.last_quote(stored) or {}).get("source")) if s]
+        return _worst([_futures_quality(quality_of(s)) for s in sources] or ["unofficial"])
+
+    def _resolve(self, symbol: str) -> tuple[str, dict]:
+        """(the symbol to read from the store, extra response fields). A futures alias is resolved now, on read; nothing is stored under it."""
+        if not futures_mod.is_future(symbol):
+            return symbol, {}
+        try:
+            r = futures_mod.resolve(self.ctx.store, symbol, self.ctx.clock.now())
+        except futures_mod.FrontUnresolved as e:
+            _fail(409, e.code, str(e), "datafeeder futures roll rule")
+        except futures_mod.FuturesError as e:
+            _fail(404 if e.code == "not_found" else 422, e.code, str(e), "datafeeder futures instruments")
+        if r["alias"] is None:
+            return r["symbol"], {}
+        return r["symbol"], {"resolved_symbol": r["symbol"], "resolved_on": r["resolved_on"], "roll_days": r["roll_days"],
+                             "resolved_expiry": r["expiry"]}
+
+    def _bars_quality(self, stored: str, rows) -> str:
+        """Stocks: as before. Futures: the worst quality among the providers that logged the bars returned (so an old range
+        written by an unofficial source is not relabelled by newer bars from a better one); no rows: the newest source."""
+        if not futures_mod.is_future(stored):
+            return self._quality()
+        if not rows:
+            return self._future_quality(stored)
+        sources = self.ctx.store.bar_sources(stored, "1d", rows[0]["ts"], rows[-1]["ts"])
+        return _worst([_futures_quality(quality_of(s)) for s in sources] or ["unofficial"])
+
     def _h_health(self, params, query):
         """Public liveness: no symbol, no provider name, no error text."""
         rows = self.ctx.store.source_health()
@@ -338,15 +387,17 @@ class FeederApp:
     def _h_symbols(self, params, query):
         _unknown(query, set())
         rows = [{k: r.get(k) for k in SYMBOL_ROW_FIELDS} for r in self.ctx.store.summary()]
-        return {"symbols": rows, "quality": self._quality()}
+        return {"symbols": rows, "quality": _worst([self._quality()] + [self._future_quality(r["symbol"]) for r in rows
+                                                                         if futures_mod.is_future(r["symbol"])])}
 
     def _h_bars(self, params, query):
         _unknown(query, BAR_PARAMS)
         symbol = _symbol(params["symbol"])
         a = _bar_args(query)
-        rows = _read(self.ctx.store, symbol, a)
-        return {"symbol": symbol, "timeframe": a["timeframe"], **_pit(a), "bars": [_bar(r) for r in rows],
-                "quality": self._quality()}
+        stored, extra = self._resolve(symbol)
+        rows = _read(self.ctx.store, stored, a)
+        return {"symbol": symbol, **extra, "timeframe": a["timeframe"], **_pit(a), "bars": [_bar(r) for r in rows],
+                "quality": self._bars_quality(stored, rows)}
 
     def _h_many_bars(self, params, query):
         _unknown(query, BAR_PARAMS | {"symbols"})
@@ -358,17 +409,29 @@ class FeederApp:
         if len(symbols) > MAX_BATCH_SYMBOLS:
             _fail(422, "invalid_field", f"at most {MAX_BATCH_SYMBOLS} symbols per request", RULE)
         a = _bar_args(query)
-        out, total = {}, 0
+        out, total, resolved, qualities = {}, 0, {}, [self._quality()]
         for sym in symbols:
-            out[sym] = [_bar(r) for r in _read(self.ctx.store, sym, a)]
+            stored, extra = self._resolve(sym)
+            if extra:
+                resolved[sym] = stored
+            rows = _read(self.ctx.store, stored, a)
+            if futures_mod.is_future(sym):
+                qualities.append(self._bars_quality(stored, rows))
+            out[sym] = [_bar(r) for r in rows]
             total += len(out[sym])
             if total > MAX_BATCH_BARS:
                 _fail(422, "invalid_field", f"the answer would exceed {MAX_BATCH_BARS} bars; narrow it with start, end or limit", RULE)
-        return {"timeframe": a["timeframe"], **_pit(a), "bars": out, "quality": self._quality()}
+        body = {"timeframe": a["timeframe"], **_pit(a), "bars": out, "quality": _worst(qualities)}
+        if resolved:
+            body["resolved"] = resolved
+        return body
 
     def _h_adjustments(self, params, query):
         _unknown(query, {"symbol", "limit"})
         symbol = _symbol(query["symbol"]) if "symbol" in query else None
+        extra = {}
+        if symbol is not None:
+            symbol, extra = self._resolve(symbol)
         limit = None
         if "limit" in query:
             raw = query["limit"]
@@ -376,15 +439,24 @@ class FeederApp:
                 _fail(422, "invalid_field", f"limit must be a whole number from 1 to {MAX_LIMIT}", RULE)
             limit = int(raw)
         rows = self.ctx.store.read_adjustments(symbol, limit)
-        return {"adjustments": [{k: r[k] for k in ADJUSTMENT_FIELDS} for r in rows], "quality": "n/a"}
+        return {**extra, "adjustments": [{k: r[k] for k in ADJUSTMENT_FIELDS} for r in rows], "quality": "n/a"}
 
     def _h_quote(self, params, query):
         _unknown(query, set())
         symbol = _symbol(params["symbol"])
-        q = self.ctx.store.last_quote(symbol)
+        stored, extra = self._resolve(symbol)
+        q = self.ctx.store.last_quote(stored)
         if q is None:
             _fail(404, "not_found", "no stored quote for this symbol", "datafeeder resources")
-        return {"quote": {k: q.get(k) for k in QUOTE_FIELDS}, "quality": quality_of(q.get("source"))}
+        quality = quality_of(q.get("source"))
+        if futures_mod.is_future(stored):
+            quality = _futures_quality(quality)
+        return {**({"symbol": symbol, **extra} if extra else {}), "quote": {k: q.get(k) for k in QUOTE_FIELDS}, "quality": quality}
+
+    def _h_futures(self, params, query):
+        """The futures configuration the person set at the CLI, with each root's collected contracts and today's front contract."""
+        _unknown(query, set())
+        return {**futures_mod.overview(self.ctx.store, self.ctx.clock.now()), "quality": "n/a"}
 
 
     # lists and levels: read-only views of the user's collection plan (changed only at the CLI)

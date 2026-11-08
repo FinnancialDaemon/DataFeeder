@@ -40,11 +40,9 @@ class FakeFetcher:
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(store_kind, make_store):
     clock = FakeClock()
-    store = MarketStore(tmp_path / "market.db", clock)
-    yield clock, store
-    store.close()
+    return clock, make_store(store_kind, clock)
 
 
 def test_first_run_backfills_and_a_quote_is_stored(env):
@@ -130,7 +128,7 @@ def test_four_to_one_readjustment_rewrites_history_and_keeps_both_versions(env):
     [ev] = store.read_adjustments("AAA")
     assert ev["ratio"] == pytest.approx(4.0) and ev["old_close"] == 100.0 and ev["new_close"] == 25.0
     assert ev["source"] == "cboe" and ev["anchor_ts"] in DAYS and ev["bars_rewritten"] == 10 and ev["tolerance"] == 0.005
-    versions = store.db.execute("SELECT close FROM bars_log WHERE ts='2025-12-22' ORDER BY rowid").fetchall()
+    versions = store.db.execute(f"SELECT close FROM bars_log WHERE ts='2025-12-22' ORDER BY {store._SEQ}").fetchall()
     assert [r["close"] for r in versions] == [100.0, 25.0]                          # both versions logged
     assert store.db.execute("SELECT DISTINCT source FROM bars_log WHERE close=25").fetchall()[0]["source"] == "cboe"
     old = store.read_bars_asof("AAA", "1d", before)                                 # known before detection: old scale

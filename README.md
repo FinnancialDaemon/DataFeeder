@@ -1,7 +1,7 @@
 # DataFeeder
 
 A standalone service for market prices: it collects daily bars and quote snapshots from the providers you enable, stores
-them in its own SQLite database (`market.db`) and serves them over a small **read-only REST API** and, for agents, an
+them in its own SQLite database (`market.db`; optionally PostgreSQL/TimescaleDB instead, see `docs/datafeeder.md`) and serves them over a small **read-only REST API** and, for agents, an
 **MCP server with a skill**.
 
 **That is all it does.** No news (that is [NewsFeeder](../NewsFeeder)), no indicators, scores, charts or analysis, no orders.
@@ -44,6 +44,10 @@ Tests: `./install.sh --with-tests && .venv/bin/pytest` (no network).
 Options (also as env vars): `--home` / `DATAFEEDER_HOME` (default `~/.datafeeder`), `--instance` /
 `DATAFEEDER_INSTANCE` (default `default`), `--port` / `DATAFEEDER_PORT` (default 8703; 8803 for instance `live`).
 `python -m datafeeder --instance paper --home DIR --port N` runs the daemon in the foreground.
+
+Equity-index futures (ES, NQ first; YM, RTY and any root you add) are a second instrument type: symbols `ES:FUT:2026-12` (a raw contract, the only thing stored) and
+`ES:FUT:front` (resolved on read by a roll rule you set). Raw overnight quotes on a schedule you set and daily bars; data quality is `unofficial` or `delayed`, never
+real time. Nothing is enabled or defaulted and no live futures provider ships (see `docs/datafeeder.md`). Manage it with `datafeeder futures ...`.
 
 ## Docs
 - `docs/install.md`: `install.sh` and `setup.sh` (flags, what they do and never do, uninstall, MCP registration).

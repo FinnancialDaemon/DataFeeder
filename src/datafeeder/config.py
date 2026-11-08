@@ -2,7 +2,9 @@
 
     DATAFEEDER_HOME (default ~/.datafeeder)        --home DIR overrides it
       secrets/                    token files for readers (mode 600), outside any repo
-      instances/<name>/           market.db (bars, quotes, settings), datafeeder-auth.db, run/, logs/
+      instances/<name>/           market.db (bars, quotes, settings), datafeeder-auth.db, run/, logs/,
+                                  backend.json (which storage backend is active: sqlite or postgres)
+      secrets/postgres-<name>.dsn the PostgreSQL connection string, only if you chose that backend (mode 600)
 
 An instance name separates data sets (for example `paper` and `live`, as the trading system does). The layout is
 compatible with a trading home: `--home ~/.trading --instance paper` puts `market.db` where the trading system kept
@@ -46,6 +48,10 @@ class Instance:
     def auth_db(self) -> Path: return self.root / "datafeeder-auth.db"
     @property
     def secrets_dir(self) -> Path: return self.home / "secrets"
+    @property
+    def backend_file(self) -> Path: return self.root / "backend.json"
+    @property
+    def pg_dsn_file(self) -> Path: return self.secrets_dir / f"postgres-{self.name}.dsn"
     @property
     def pidfile(self) -> Path: return self.run_dir / "datafeeder.pid"
     @property

@@ -8,6 +8,8 @@
     watch list|add SYMBOL...|rm SYMBOL...            (the symbols to collect)
     lists list|show NAME|create NAME [--level L] [--description T]|rm NAME|rename OLD NEW|add NAME SYMBOL...|
           remove NAME SYMBOL...|set-level NAME LEVEL|none|adopt-watch NAME     (named ticker lists)
+    futures list|examples|adopt ROOT|add ROOT --months M,.. --multiplier X --expiry-rule R --contracts N --tz TZ [--session T]|
+            set ROOT [...]|rm ROOT|roll-days show|set N|schedule show|set ...|clear|resolve SYMBOL    (equity-index futures)
     levels list|examples|adopt NAME|add NAME --provider P --kind bars|quotes [--interval S] [--max-symbols N]|
            set NAME [--provider P] [--interval S|none] [--max-symbols N|none] [--timeframe T] [--description T]|rm NAME
     adjust-tolerance show|set FRACTION               (re-adjustment check, e.g. 0.005 = 0.5%)
@@ -18,6 +20,7 @@
     quote SYMBOL                                     the last stored quote
     status
     tokens create NAME [--ttl 30d] [--file PATH]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
+    db status|use sqlite|postgres|test|prepare|migrate   storage backend (SQLite default, optional PostgreSQL)
     mcp                                              MCP tool server on stdio for agents (needs the [mcp] extra)
 
 Mechanism vs politics: which providers run, how often, how far back the first run reaches, which domains may be fetched
@@ -36,13 +39,12 @@ import urllib.request
 from datetime import timedelta
 from pathlib import Path
 
-from datafeeder import config, daemon, lists, settings
+from datafeeder import config, daemon, dbcmd, dbconfig, futures, lists, settings
 from datafeeder import providers as providers_mod
 from datafeeder.auth import AuthStore, parse_ttl
 from datafeeder.clock import SystemClock
 from datafeeder.errors import ConfigError, DataFeederError, FeedError
 from datafeeder.fetch import PLACEHOLDER_CONTACT, HttpFetcher, check_symbol, resolve_contact, valid_contact
-from datafeeder.store import MarketStore
 
 ACTOR = "user:cli"
 EXAMPLE_LABEL = providers_mod.EXAMPLE_LABEL
@@ -61,7 +63,9 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
             return _tokens(args, instance, clock, out)
         if cmd == "mcp":
             return _mcp(args, instance)
-        store = MarketStore(instance.market_db, clock)
+        if cmd == "db":
+            return dbcmd.run(args, instance, clock, out)
+        store = dbconfig.open_store(instance, clock, writer=cmd == "collect")
         try:
             if cmd == "providers":
                 return _providers(args, store, out)
@@ -73,6 +77,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _lists(args, store, out)
             if cmd == "levels":
                 return _levels(args, store, out)
+            if cmd == "futures":
+                return _futures(args, store, clock, out)
             if cmd == "adjust-tolerance":
                 return _adjust_tolerance(args, store, out)
             if cmd == "contact":
@@ -80,17 +86,29 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
             if cmd == "collect":
                 return _collect(args, store, clock, fetcher, out)
             if cmd == "bars":
-                return _bars(args, store, out)
+                return _bars(args, store, clock, out)
             if cmd == "symbols":
                 return _symbols(store, out)
             if cmd == "quote":
-                return _quote(args, store, out)
-            return _status(instance, store, out)
+                return _quote(args, store, clock, out)
+            return _status(instance, store, clock, out)
         finally:
             store.close()
     except (DataFeederError, ValueError) as e:
         out(f"error: {e}")
         return 1
+    except Exception as e:
+        if type(e).__module__.split(".")[0] not in ("psycopg", "psycopg_pool"):
+            raise
+        out(f"error: PostgreSQL: {dbconfig.scrub(str(e).strip(), _dsn_or_none(instance))}")
+        return 1
+
+
+def _dsn_or_none(instance):
+    try:
+        return dbconfig.resolve(instance).dsn
+    except DataFeederError:
+        return None
 
 
 # ---- providers and domains (user politics, stored in market.db) ------------------------------------------------
@@ -162,12 +180,19 @@ def _domains(args, store, out):
     return 0
 
 
-def _symbols_arg(raw, out):
-    """check_symbol for each; None (after printing the error) when one is bad, so nothing is half applied."""
+def _symbols_arg(raw, out, allow=None):
+    """check_symbol for each; None (after printing the error) when one is bad, so nothing is half applied.
+    `allow="contract"` also accepts raw futures contracts (ES:FUT:2026-12); `allow="read"` also the front alias."""
     syms = []
     for text in raw:
         try:
-            syms.append(check_symbol(text))
+            if allow and futures.is_future(text):
+                if allow == "contract":
+                    syms.append(futures.check_collectable(text))
+                else:
+                    syms.append(futures.normalize(text))
+            else:
+                syms.append(check_symbol(text))
         except FeedError as e:
             out(f"error: {e}")
             return None
@@ -365,6 +390,114 @@ def _levels(args, store, out):
     return 0
 
 
+# ---- futures (user politics, stored in market.db settings) ------------------------------------------------------
+def _spec_from_args(args) -> dict:
+    spec = {"root": args.root}
+    if args.months is not None:
+        try:
+            spec["months"] = [int(m) for m in args.months.split(",")]
+        except ValueError:
+            raise futures.FuturesError("months must be a comma list of month numbers, for example 3,6,9,12") from None
+    for key in ("multiplier", "expiry_rule", "contracts", "tz", "session", "name"):
+        value = getattr(args, key, None)
+        if value is not None:
+            spec[key] = value
+    return spec
+
+
+def _show_spec(s):
+    return (f"{s['root']:6} months {','.join(map(str, s['months']))}  x{s['multiplier']:g}  expiry {s['expiry_rule']}  "
+            f"{s['contracts']} contract(s) collected  tz {s['tz']}" + (f"  session: {s['session']}" if s.get("session") else ""))
+
+
+def _futures(args, store, clock, out):
+    """Equity-index futures: instruments, the roll rule and the overnight schedule. Nothing is shipped enabled; no defaults."""
+    cmd, kw = args.futures_cmd, {"actor": ACTOR}
+    now = clock.now()
+    try:
+        if cmd == "list":
+            view = futures.overview(store, now)
+            for row in view["instruments"]:
+                out(_show_spec(row))
+                out(f"       collecting: {', '.join(c['symbol'] + ' (expires ' + c['expiry'] + ')' for c in row['contracts_collected'])}")
+                if row["front"]:
+                    out(f"       front today ({row['front']['resolved_on']}): {row['front']['symbol']}")
+            if not view["instruments"]:
+                out("no futures instruments; see the examples with: futures examples")
+            out("roll days: " + (str(view["roll_days"]) if view["roll_days"] is not None
+                                 else "not set (ROOT:FUT:front is refused until you run: futures roll-days set N)"))
+            _show_schedule(view["schedule"], out)
+            out("collecting now" if view["collecting"] else "idle: " + "; ".join(view["not_collecting_because"]))
+            return 0
+        if cmd == "examples":
+            out(f"shipped instruments ({EXAMPLE_LABEL}); check them against the exchange. Adopt one with: futures adopt ROOT")
+            for e in futures.EXAMPLE_INSTRUMENTS:
+                out("  " + _show_spec(e) + f"  ({e['name']})")
+            return 0
+        if cmd == "resolve":
+            sym = futures.normalize(args.symbol)
+            if sym is None:
+                out(f"error: {args.symbol!r} is not a futures symbol (ROOT:FUT:YYYY-MM or ROOT:FUT:front)")
+                return 2
+            r = futures.resolve(store, sym, now)
+            out(f"{sym} -> {r['symbol']}" + (f" (front on {r['resolved_on']}, roll {r['roll_days']} days before expiry {r['expiry']})" if r["alias"] else ""))
+            return 0
+        if cmd == "roll-days":
+            if args.roll_cmd == "show":
+                days = futures.roll_days(store)
+                out(f"roll days: {days if days is not None else 'not set'}")
+                return 0
+            days = futures.set_roll_days(store, args.days, reason=f"futures roll-days set {args.days}", **kw)
+            out(f"roll days: {days} (front rolls to the next contract {days} days before expiry)")
+            return 0
+        if cmd == "schedule":
+            if args.schedule_cmd == "show":
+                _show_schedule(futures.schedule(store), out)
+                out(("collecting now" if (st := futures.status(store, now))["collecting"] else "idle: " + "; ".join(st["not_collecting_because"])))
+                return 0
+            if args.schedule_cmd == "clear":
+                futures.clear_schedule(store, reason="futures schedule clear", **kw)
+                out("futures schedule cleared (nothing is collected for futures; stored data kept)")
+                return 0
+            sched = futures.make_schedule(args.provider, args.interval, args.start, args.end, args.tz,
+                                          futures.parse_days(args.days), args.bars_at)
+            futures.set_schedule(store, sched, reason="futures schedule set", **kw)
+            _show_schedule(sched, out)
+            out("the provider must be enabled (providers enable NAME) and its host allowed (domains allow HOST)")
+            return 0
+        root = args.root.strip().upper()
+        if cmd == "adopt":
+            futures.adopt_example(store, root, reason=f"futures adopt {root}", **kw)
+            out(f"{root}: adopted from the examples ({EXAMPLE_LABEL}); nothing is collected until a schedule is set")
+        elif cmd == "add":
+            futures.add_instrument(store, _spec_from_args(args), reason=f"futures add {root}", **kw)
+            out(f"{root}: added")
+        elif cmd == "set":
+            changes = _spec_from_args(args)
+            changes.pop("root")
+            if not changes:
+                out("error: nothing to change; give --months, --multiplier, --expiry-rule, --contracts, --tz, --session or --name")
+                return 2
+            futures.set_instrument(store, root, changes, reason=f"futures set {root}", **kw)
+            out(f"{root}: updated")
+        else:  # rm
+            futures.remove_instrument(store, root, reason=f"futures rm {root}", **kw)
+            out(f"{root}: removed (stored bars and quotes are kept)")
+    except DataFeederError as e:
+        out(f"error: {e}")
+        return 2
+    return 0
+
+
+def _show_schedule(s, out):
+    if not s:
+        out("schedule: not set (futures schedule set ...); nothing is collected")
+        return
+    days = ",".join(futures.DAYS[d] for d in s["days"])
+    out(f"schedule: provider {s['provider']}, quotes every {int(s['interval_s'])}s from {s['start']} to {s['end']} {s['tz']} "
+        f"(windows start on {days}); daily bars " + (f"at {s['bars_at']}" if s.get("bars_at") else "not scheduled"))
+
+
 # ---- collect, read, status ---------------------------------------------------------------------------------------
 def _collect(args, store, clock, fetcher, out):
     from datafeeder.crawler import Scheduler
@@ -381,17 +514,17 @@ def _collect(args, store, clock, fetcher, out):
             out("error: give SYMBOL... or --level, not both")
             return 2
     elif args.symbols:
-        symbols = _symbols_arg(args.symbols, out)
+        symbols = _symbols_arg(args.symbols, out, "contract")
         if symbols is None:
             return 2
-    elif not settings.stored_watch(store) and not lists.runnable_levels(store):
+    elif not settings.stored_watch(store) and not lists.runnable_levels(store) and futures.plan(store, clock.now()) is None:
         out("no watched symbols; add some with: datafeeder watch add SYMBOL... (or: collect once SYMBOL...)")
         return 2
     if fetcher is None:
         fetcher = HttpFetcher(settings.stored_domains(store),
                               contact=resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0])
     reports = Scheduler(store, fetcher, clock, stored, lambda: settings.stored_watch(store),
-                        lambda: lists.runnable_levels(store)).collect_once(symbols, args.level)
+                        lambda: lists.runnable_levels(store), lambda now: futures.plan(store, now)).collect_once(symbols, args.level)
     if args.level and not reports:
         out(f"level {args.level!r} does not collect now: " + "; ".join(lists.level_view(store, lists.get_level(store, args.level))["not_collecting_because"]))
         return 2
@@ -404,8 +537,21 @@ def _collect(args, store, clock, fetcher, out):
     return 1 if failed == len(reports) else 0         # one failing provider never fails the run; all failing does
 
 
-def _bars(args, store, out):
-    sym = _symbols_arg([args.symbol], out)
+def _read_symbol(raw, store, clock, out):
+    """The stored symbol to read (a futures alias is resolved now and shown), or None after printing the error."""
+    sym = _symbols_arg([raw], out, "read")
+    if sym is None:
+        return None
+    if futures.is_future(sym[0]):
+        r = futures.resolve(store, sym[0], clock.now())
+        if r["alias"]:
+            out(f"{r['alias']} -> {r['symbol']} (front on {r['resolved_on']}, roll {r['roll_days']} days before expiry {r['expiry']})")
+        return [r["symbol"]]
+    return sym
+
+
+def _bars(args, store, clock, out):
+    sym = _read_symbol(args.symbol, store, clock, out)
     if sym is None:
         return 2
     rows = store.read_bars(sym[0], "1d", args.start, args.end, args.limit)
@@ -425,8 +571,8 @@ def _symbols(store, out):
     return 0
 
 
-def _quote(args, store, out):
-    sym = _symbols_arg([args.symbol], out)
+def _quote(args, store, clock, out):
+    sym = _read_symbol(args.symbol, store, clock, out)
     if sym is None:
         return 2
     q = store.last_quote(sym[0])
@@ -438,7 +584,7 @@ def _quote(args, store, out):
     return 0
 
 
-def _status(instance, store, out):
+def _status(instance, store, clock, out):
     providers = settings.stored_providers(store)
     enabled = sorted(p["name"] for p in providers if p.get("enabled"))
     watched = settings.stored_watch(store)
@@ -446,6 +592,12 @@ def _status(instance, store, out):
     out(f"market.db: {sum(r['bars'] for r in summary)} daily bars in {len(summary)} symbols; "
         f"enabled providers: {', '.join(enabled) or 'none'}; watched: {len(watched)}; "
         f"lists: {len(lists.list_lists(store)) - bool(watched)}; levels: {len(lists.list_levels(store))}")
+    specs = futures.instruments(store)
+    if specs or futures.schedule(store):
+        st = futures.status(store, clock.now())
+        out(f"futures: {', '.join(sorted(specs)) or 'no instruments'}; roll days "
+            f"{futures.roll_days(store) if futures.roll_days(store) is not None else 'not set'}; "
+            + ("collecting" if st["collecting"] else "idle: " + "; ".join(st["not_collecting_because"])))
     health = {h["source"]: h for h in store.source_health()}
     for name in sorted(set(health) | {p["name"] for p in providers}):
         h = health.get(name)
@@ -525,7 +677,8 @@ def _mcp(args, instance):
 
 # ---- tokens ---------------------------------------------------------------------------------------------------
 def _tokens(args, instance, clock, out):
-    auth = AuthStore(instance.auth_db, clock)
+    store = dbconfig.open_store(instance, clock) if dbconfig.resolve(instance).kind == "postgres" else None
+    auth = dbconfig.open_auth(instance, store, clock) if store else AuthStore(instance.auth_db, clock)
     try:
         cmd = args.tokens_cmd
         if cmd == "create":
@@ -558,6 +711,8 @@ def _tokens(args, instance, clock, out):
         return 0
     finally:
         auth.close()
+        if store:
+            store.close()
 
 
 # ---- parser ---------------------------------------------------------------------------------------------------
@@ -648,11 +803,60 @@ def build_parser():
     lset.add_argument("--max-symbols", dest="max_symbols")
     lset.add_argument("--description")
     lv.add_parser("rm", help="remove an unused level").add_argument("name")
+    fu = fs.add_parser("futures", help="equity-index futures: instruments, roll rule, overnight schedule (none by default)")
+    fus = fu.add_subparsers(dest="futures_cmd", required=True)
+    fus.add_parser("list", help="instruments, collected contracts, roll days, schedule")
+    fus.add_parser("examples", help=f"shipped instruments ({EXAMPLE_LABEL})")
+    fus.add_parser("adopt", help="add a shipped example instrument").add_argument("root")
+    for name, required in (("add", True), ("set", False)):
+        fa = fus.add_parser(name, help="add an instrument (every flag but --session/--name required)" if required else "change an instrument")
+        fa.add_argument("root")
+        fa.add_argument("--months", required=required, help="contract months, for example 3,6,9,12")
+        fa.add_argument("--multiplier", type=float, required=required)
+        fa.add_argument("--expiry-rule", dest="expiry_rule", required=required, choices=sorted(futures.EXPIRY_RULES))
+        fa.add_argument("--contracts", type=int, required=required, help="how many upcoming contracts to collect")
+        fa.add_argument("--tz", required=required, help="IANA time zone that decides 'today' for expiry and roll")
+        fa.add_argument("--session", help="session text (informational)")
+        fa.add_argument("--name", help="display name (informational)")
+    fus.add_parser("rm", help="remove an instrument (stored data stays)").add_argument("root")
+    fus.add_parser("resolve", help="show what a futures symbol resolves to today").add_argument("symbol")
+    rd = fus.add_parser("roll-days", help="front rolls to the next contract this many days before expiry (no default)").add_subparsers(dest="roll_cmd", required=True)
+    rd.add_parser("show")
+    rd.add_parser("set").add_argument("days", type=int)
+    sc = fus.add_parser("schedule", help="the overnight quote window and the daily-settlement fetch (no default)").add_subparsers(dest="schedule_cmd", required=True)
+    sc.add_parser("show")
+    sc.add_parser("clear", help="stop collecting futures")
+    ss_ = sc.add_parser("set", help="every flag but --bars-at is required")
+    ss_.add_argument("--provider", required=True, help="a stored, enabled provider whose adapter serves futures")
+    ss_.add_argument("--interval", type=float, required=True, help=f"seconds between quote fetches inside the window (at least {futures.MIN_INTERVAL_S})")
+    ss_.add_argument("--start", required=True, help="window start, local HH:MM")
+    ss_.add_argument("--end", required=True, help="window end, local HH:MM (earlier than start = overnight)")
+    ss_.add_argument("--tz", required=True, help="IANA time zone of start/end/bars-at")
+    ss_.add_argument("--days", required=True, help="weekdays on which a window STARTS, for example sun,mon,tue,wed,thu")
+    ss_.add_argument("--bars-at", dest="bars_at", help="local HH:MM of the once-a-day daily-settlement bars fetch, on the --days only (omit: none)")
     fs.add_parser("quote", help="the last stored quote").add_argument("symbol")
     fs.add_parser("status", help="bar counts, provider health, daemon state")
     m = fs.add_parser("mcp", help="MCP tool server on stdio for agents (read-only, needs the [mcp] extra)")
     m.add_argument("--token-file", default=None, help="file holding one API token (default: <home>/secrets/mcp.token)")
     m.add_argument("--api-url", default=None, help="REST base URL (default: http://127.0.0.1:<instance port>)")
+    db = fs.add_parser("db", help="storage backend: SQLite (default) or PostgreSQL; status, switch, copy").add_subparsers(dest="db_cmd", required=True)
+    db.add_parser("status", help="the active backend and where the choice comes from (never the password)")
+    du = db.add_parser("use", help="switch backend; takes effect on the next daemon/API/MCP start")
+    du.add_argument("backend", choices=list(dbconfig.KINDS))
+    dsn = du.add_mutually_exclusive_group()
+    dsn.add_argument("--dsn-stdin", action="store_true", help="postgres: read the connection string from stdin and keep it in <home>/secrets (mode 600)")
+    dsn.add_argument("--dsn-file", help="postgres: copy the connection string from this file into <home>/secrets (mode 600)")
+    du.add_argument("--no-check", action="store_true", help="do not test the connection first")
+    dt = db.add_parser("test", help="connect to PostgreSQL and report; stores nothing")
+    dt.add_argument("--dsn-stdin", action="store_true", help="test the connection string on stdin instead of the configured one")
+    dp = db.add_parser("prepare", help="optional PostgreSQL setup, only what you ask for and the server permits")
+    dp.add_argument("--dsn-stdin", action="store_true")
+    dp.add_argument("--create-database", action="store_true", help="create the database named in the connection string if it is missing")
+    dp.add_argument("--timescaledb", action="store_true", help="CREATE EXTENSION timescaledb if the server has it")
+    dm = db.add_parser("migrate", help="verified copy of all data to the other backend; the source stays untouched")
+    dm.add_argument("--from", dest="src", required=True, choices=list(dbconfig.KINDS))
+    dm.add_argument("--to", dest="dst", required=True, choices=list(dbconfig.KINDS))
+    dm.add_argument("--replace-target", action="store_true", help="the target may hold rows: empty its tables first")
     t = fs.add_parser("tokens", help="API tokens for the readers of the REST API")
     ts = t.add_subparsers(dest="tokens_cmd", required=True)
     tc = ts.add_parser("create", help="create a token (shown once)")

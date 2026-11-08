@@ -11,9 +11,12 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, store_kind, make_store):
+    """The token store on each backend: its own file (SQLite) or the Postgres schema of the prices."""
     clock = FakeClock()
-    return clock, AuthStore(tmp_path / "a.db", clock)
+    if store_kind == "sqlite":
+        return clock, AuthStore(tmp_path / "a.db", clock)
+    return clock, AuthStore(make_store("postgres", clock).db, clock)
 
 
 def test_create_verify_and_audit_never_holds_the_secret(env):
@@ -70,13 +73,17 @@ def test_tokens_from_the_news_feeder_and_the_trading_system_are_not_ours(env):
             a.verify(foreign)
 
 
-def test_the_token_file_is_private_and_stores_no_secret(env, tmp_path):
+def test_the_token_file_is_private_and_stores_no_secret(env, tmp_path, store_kind):
     import sqlite3
     clock, a = env
     _, token = a.create("x")
-    a.close()
-    assert ((tmp_path / "a.db").stat().st_mode & 0o777) == 0o600
-    raw = sqlite3.connect(tmp_path / "a.db")
-    dump = " ".join(str(v) for row in raw.execute("SELECT * FROM tokens") for v in row)
-    raw.close()
+    if store_kind == "sqlite":
+        a.close()
+        assert ((tmp_path / "a.db").stat().st_mode & 0o777) == 0o600
+        raw = sqlite3.connect(tmp_path / "a.db")
+        rows = list(raw.execute("SELECT * FROM tokens")) + list(raw.execute("SELECT * FROM audit"))
+        raw.close()
+    else:
+        rows = [tuple(r) for t in ("tokens", "audit") for r in a._db.execute(f"SELECT * FROM {t}")]
+    dump = " ".join(str(v) for row in rows for v in row)
     assert token.split("_", 2)[2] not in dump and token not in dump

@@ -29,7 +29,7 @@ def sh(args, cwd, env=None, stdin=None):
 def root(tmp_path):
     r = tmp_path / "repo"
     r.mkdir()
-    for f in ("install.sh", "setup.sh", "requirements.lock", "requirements-mcp.lock"):
+    for f in ("install.sh", "setup.sh", "requirements.lock", "requirements-mcp.lock", "requirements-postgres.lock"):
         shutil.copy(REPO / f, r / f)
     return r
 
@@ -228,7 +228,7 @@ def test_setup_register_mcp_prints_command(ready, senv, tmp_path):
 
 def test_setup_interactive_via_stdin(ready, senv, tmp_path):
     home = tmp_path / "h"
-    answers = "cdn-api.cboe.com\ncboe:600:30\nnvda soxx\nme@example.com\ndefault\nn\nn\nn\n"
+    answers = "\ncdn-api.cboe.com\ncboe:600:30\nnvda soxx\nme@example.com\ndefault\nn\nn\nn\n"
     r = sh(["setup.sh", "--home", home], ready, senv, stdin=answers)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "example, not a recommendation" in r.stdout
@@ -239,7 +239,7 @@ def test_setup_interactive_via_stdin(ready, senv, tmp_path):
 
 def test_setup_interactive_empty_answers_skip_everything(ready, senv, tmp_path):
     home = tmp_path / "h"
-    r = sh(["setup.sh", "--home", home], ready, senv, stdin="\n" * 12)
+    r = sh(["setup.sh", "--home", home], ready, senv, stdin="\n" * 14)
     assert r.returncode == 0 and "nothing was changed" in r.stdout
     assert "enabled providers: none" in r.stdout and not (home / "secrets").exists()
     r = sh(["setup.sh", "--home", home], ready, senv, stdin="")      # EOF counts as empty
@@ -248,6 +248,106 @@ def test_setup_interactive_empty_answers_skip_everything(ready, senv, tmp_path):
 
 def test_setup_interactive_invalid_answer_rejected(ready, senv, tmp_path):
     home = tmp_path / "h"
-    r = sh(["setup.sh", "--home", home], ready, senv, stdin="bad/host\n\nNVDA\n\n\n\n\n\n")
+    r = sh(["setup.sh", "--home", home], ready, senv, stdin="\nbad/host\n\nNVDA\n\n\n\n\n\n")
     assert r.returncode == 2 and "bare host" in r.stderr
     assert df(ready, senv, home, "watch", "list").strip().startswith("no watched")
+
+
+# ---- the optional PostgreSQL backend -----------------------------------------------------------------------------
+def test_install_postgres_extra_is_opt_in(root, env, stub):
+    r = sh(["install.sh", "--python", stub], root, env)
+    assert r.returncode == 0 and "requirements-postgres.lock" not in r.stdout.split("Left alone")[0]
+    assert "--with-postgres" in r.stdout.split("Left alone")[1]
+    shutil.rmtree(root / ".venv")
+    r = sh(["install.sh", "--python", stub, "--with-postgres"], root, env)
+    assert r.returncode == 0 and "requirements-postgres.lock" in r.stdout and ".[mcp,postgres]" in r.stdout
+    assert "sudo" not in r.stdout and "--with-postgres" in sh(["install.sh", "-h"], root, env).stdout
+    assert any("requirements-postgres.lock" in line for line in log(env))
+    assert not Path(env["HOME"], ".datafeeder").exists()
+
+
+def test_setup_help_lists_the_backend_options(ready, senv):
+    out = sh(["setup.sh", "-h"], ready, senv).stdout
+    for flag in ("--backend", "--pg-dsn-file", "--pg-create-database", "--pg-timescaledb", "--db-migrate"):
+        assert flag in out
+
+
+def test_setup_backend_sqlite_is_explicit_and_default_changes_nothing(ready, senv, tmp_path):
+    home = tmp_path / "h"
+    assert cli(ready, senv, home, "--non-interactive").returncode == 0
+    assert not (home / "instances" / "default" / "backend.json").exists()          # not choosing = default, nothing written
+    r = cli(ready, senv, home, "--non-interactive", "--backend", "sqlite")
+    assert r.returncode == 0 and "backend: sqlite (from backend.json)" in r.stdout
+    assert cli(ready, senv, home, "--non-interactive", "--backend", "sqlite").returncode == 0     # re-runnable
+
+
+@pytest.mark.parametrize("args,msg", [
+    (["--backend", "mysql"], "not valid"),
+    (["--backend", "sqlite", "--pg-create-database"], "need --backend postgres"),
+    (["--db-migrate"], "need --backend postgres"),
+    (["--backend", "postgres"], "needs --pg-dsn-file"),
+    (["--backend", "postgres", "--pg-dsn-file", "/nonexistent/x.dsn"], "not a file"),
+])
+def test_setup_backend_validation_changes_nothing(ready, senv, tmp_path, args, msg):
+    home = tmp_path / "h"
+    r = cli(ready, senv, home, "--non-interactive", "--watch", "NVDA", *args)
+    assert r.returncode == 2 and msg in r.stderr and "nothing was changed" in r.stderr
+    assert not (home / "instances").exists() and not (home / "secrets").exists()
+
+
+def test_setup_postgres_bad_shape_is_rejected_without_echoing_it(ready, senv, tmp_path):
+    f = tmp_path / "x.dsn"
+    f.write_text("hunter2-not-a-dsn\n")
+    r = cli(ready, senv, tmp_path / "h", "--non-interactive", "--backend", "postgres", "--pg-dsn-file", f)
+    assert r.returncode == 2 and "hunter2" not in r.stdout + r.stderr
+
+
+def test_setup_postgres_unreachable_stops_before_changing_anything_and_hides_the_password(ready, senv, tmp_path):
+    f = tmp_path / "x.dsn"
+    f.write_text("postgresql://u:hunter2@127.0.0.1:1/db?connect_timeout=2\n")
+    home = tmp_path / "h"
+    r = cli(ready, senv, home, "--non-interactive", "--backend", "postgres", "--pg-dsn-file", f, "--watch", "NVDA")
+    assert r.returncode == 1 and "cannot use that PostgreSQL connection" in r.stderr
+    assert "hunter2" not in r.stdout + r.stderr
+    assert not (home / "instances" / "default" / "backend.json").exists()          # still SQLite
+    assert not list((home / "secrets").glob("*.dsn")) if (home / "secrets").exists() else True
+    assert "NVDA" not in df(ready, senv, home, "watch", "list")
+
+
+def test_setup_interactive_postgres_answer_without_a_dsn_skips(ready, senv, tmp_path):
+    home = tmp_path / "h"
+    r = sh(["setup.sh", "--home", home], ready, senv, stdin="postgres\n" + "\n" * 14)
+    assert r.returncode == 0 and "left as it is" in r.stdout and not (home / "instances" / "default" / "backend.json").exists()
+
+
+def test_setup_interactive_postgres_password_is_never_printed(ready, senv, tmp_path):
+    home = tmp_path / "h"
+    dsn = "postgresql://u:hunter2@127.0.0.1:1/db?connect_timeout=2"
+    r = sh(["setup.sh", "--home", home], ready, senv, stdin=f"postgres\n{dsn}\nn\nn\nn\n" + "\n" * 14)
+    assert r.returncode == 1 and "hunter2" not in r.stdout + r.stderr
+
+
+def test_setup_postgres_full_flow(ready, senv, tmp_path, pg_dsn):
+    """Against a real local PostgreSQL (DATAFEEDER_TEST_PG_DSN): choose, test, switch, migrate, re-run."""
+    import psycopg
+    inst = f"dfs{os.getpid()}"
+    home = tmp_path / "h"
+    f = tmp_path / "pg.dsn"
+    f.write_text(pg_dsn + "\n")
+    base = ("--non-interactive", "--instance", inst, "--backend", "postgres", "--pg-dsn-file", f)
+    try:
+        # data first in SQLite, then switch and copy it
+        assert cli(ready, senv, home, "--non-interactive", "--instance", inst, "--watch", "NVDA").returncode == 0
+        r = cli(ready, senv, home, *base, "--db-migrate")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "backend: postgres (from backend.json)" in r.stdout and "settings:" in r.stdout and "count verified" in r.stdout
+        assert stat.S_IMODE((home / "secrets" / f"postgres-{inst}.dsn").stat().st_mode) == 0o600
+        out = subprocess.run([str(ready / ".venv/bin/datafeeder"), "--home", str(home), "--instance", inst, "watch", "list"],
+                             env={"PATH": "/usr/bin:/bin", **senv}, capture_output=True, text=True).stdout
+        assert out.split() == ["NVDA"]                                              # now read from PostgreSQL
+        r = cli(ready, senv, home, *base)                                           # re-running is fine
+        assert r.returncode == 0
+        assert cli(ready, senv, home, "--non-interactive", "--instance", inst, "--backend", "sqlite").returncode == 0
+    finally:
+        with psycopg.connect(pg_dsn, autocommit=True) as c:
+            c.execute(f"DROP SCHEMA IF EXISTS datafeeder_{inst} CASCADE")

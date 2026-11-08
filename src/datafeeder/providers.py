@@ -22,7 +22,10 @@ EXAMPLE_LABEL = "example, not a recommendation"
 
 class Provider(Protocol):
     name: str                 # adapter name, also the `source` stored on a quote
-    quality: str              # "delayed", "realtime" or "n/a": what the API reports for this provider's data
+    quality: str              # "delayed", "unofficial", "realtime" or "n/a": what the API reports for this provider's data
+    # Optional class attribute `futures = True`: the adapter also serves futures contracts (`ES:FUT:2026-12`, see futures.py).
+    # `unofficial` = a free source with no exchange licence or guarantee (may be delayed, incomplete or not the official
+    # settlement); like `delayed`, it is research grade and never execution grade.
     timeframes: tuple         # the bar timeframes it can give
 
     def bars_request(self, symbol: str, timeframe: str) -> Request: ...

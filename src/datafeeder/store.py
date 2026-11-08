@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from datafeeder.clock import Clock, SystemClock
+from datafeeder.errors import ConfigError
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS bars (
@@ -77,8 +78,20 @@ CREATE TABLE IF NOT EXISTS lists_history (
 """
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 DETAIL_MAX = 300
+BAR_COLUMNS = "symbol, timeframe, ts, open, high, low, close, volume"
 BAR_FIELDS = ("ts", "open", "high", "low", "close", "volume")
+QUOTE_COLUMNS = "symbol, ts, source, price, bid, ask, volume, prev_close"
 QUOTE_FIELDS = ("symbol", "ts", "source", "price", "bid", "ask", "volume", "prev_close")
+
+
+TABLES = ("bars", "quotes", "source_health", "settings", "settings_history", "bars_log", "adjustment_events", "levels",
+          "lists", "list_members", "lists_history")
+
+
+def _table(name: str) -> str:
+    if name not in TABLES:
+        raise ValueError(f"unknown table {name!r}")
+    return name
 
 
 def fmt_time(dt: datetime) -> str:
@@ -93,9 +106,21 @@ def clean_text(text, limit: int = DETAIL_MAX) -> str:
 
 
 class MarketStore:
-    def __init__(self, path, clock: Clock | None = None):
+    """The SQLite backend (the default). `PostgresMarketStore` (pgstore.py) has the same public methods; `dbconfig.open_store`
+    picks one. Both keep the table layout above, so everything above this class (collector, lists, API) is backend-blind."""
+    _SEQ = "rowid"                 # insertion order of bars_log rows (Postgres: the `seq` identity column)
+    kind = "sqlite"
+
+    def __init__(self, path, clock: Clock | None = None, *, readonly: bool = False):
+        """`readonly=True` (the migration source): the file must exist; nothing is created, switched or written."""
         self.clock = clock or SystemClock()
         self._lock = threading.RLock()
+        if readonly:
+            if not Path(path).exists():
+                raise ConfigError(f"no SQLite database at {path}")
+            self.db = sqlite3.connect(f"{Path(path).absolute().as_uri()}?mode=ro", uri=True, check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+            return
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), check_same_thread=False, timeout=15.0)
         self.db.row_factory = sqlite3.Row
@@ -114,6 +139,31 @@ class MarketStore:
     def close(self) -> None:
         with self._lock:
             self.db.close()
+
+    def acquire_writer_lock(self) -> None:
+        """One collector per store. SQLite relies on the daemon's pidfile; Postgres takes an advisory lock (pgstore.py)."""
+
+    def check_writer_lock(self) -> None:
+        """Raises ConfigError when a held writer lock was lost (Postgres only; SQLite has none)."""
+
+    # whole-table export/import, for `datafeeder db migrate` (migrate.py) ---------------------------------------
+    def table_count(self, table: str) -> int:
+        return self.db.execute(f"SELECT COUNT(*) FROM {_table(table)}").fetchone()[0]
+
+    def stream_rows(self, table: str, columns, order: str, size: int = 5000):
+        """Rows of `table` (tuples of `columns`) in `order`, in batches, without holding the table in memory."""
+        cur = self.db.execute(f"SELECT {', '.join(columns)} FROM {_table(table)} ORDER BY {order}")
+        while batch := cur.fetchmany(size):
+            yield [tuple(r) for r in batch]
+
+    def import_rows(self, table: str, columns, rows) -> None:
+        self.db.executemany(f"INSERT INTO {_table(table)} ({', '.join(columns)}) VALUES ({','.join('?' * len(columns))})", rows)
+
+    def clear_table(self, table: str) -> None:
+        self.db.execute(f"DELETE FROM {_table(table)}")
+
+    def finish_import(self, tables) -> None:
+        """Called once after an import (Postgres re-seats its identity counters)."""
 
     def __enter__(self):
         return self
@@ -140,19 +190,22 @@ class MarketStore:
     def _write_bars(self, rows, stamp, source) -> int:
         """Replace the current rows and log each changed version (caller holds the lock and the transaction). Returns
         how many bars were logged (new or changed)."""
-        self.db.executemany(
-            "INSERT OR REPLACE INTO bars (symbol, timeframe, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)", rows)
+        self._upsert_bars(rows)
         logged = 0
         for r in rows:
             last = self.db.execute(
                 "SELECT open, high, low, close, volume FROM bars_log WHERE symbol=? AND timeframe=? AND ts=?"
-                " ORDER BY ingest_time DESC, rowid DESC LIMIT 1", r[:3]).fetchone()
+                f" ORDER BY ingest_time DESC, {self._SEQ} DESC LIMIT 1", r[:3]).fetchone()
             if last is None or tuple(last) != r[3:]:
                 self.db.execute(
                     "INSERT INTO bars_log (symbol, timeframe, ts, ingest_time, source, open, high, low, close, volume)"
                     " VALUES (?,?,?,?,?,?,?,?,?,?)", (*r[:3], stamp, source, *r[3:]))
                 logged += 1
         return logged
+
+    def _upsert_bars(self, rows) -> None:
+        self.db.executemany(
+            "INSERT OR REPLACE INTO bars (symbol, timeframe, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)", rows)
 
     def apply_adjustment(self, symbol: str, timeframe: str, bars: list[dict], source: str, event: dict) -> int:
         """One transaction: rewrite `bars` (the provider's re-adjusted history) and record the event (anchor_ts,
@@ -189,14 +242,14 @@ class MarketStore:
         are absent. Same range and limit rules as read_bars."""
         asof = fmt_time(asof) if isinstance(asof, datetime) else asof
         sql = ("SELECT l.ts, l.open, l.high, l.low, l.close, l.volume, l.ingest_time, l.source FROM bars_log l"
-               " WHERE l.symbol=? AND l.timeframe=? AND l.ts>=? AND l.ts<=? AND l.rowid = (SELECT m.rowid FROM bars_log m"
-               " WHERE m.symbol=l.symbol AND m.timeframe=l.timeframe AND m.ts=l.ts AND m.ingest_time<=?"
-               " ORDER BY m.ingest_time DESC, m.rowid DESC LIMIT 1)")
+               f" WHERE l.symbol=? AND l.timeframe=? AND l.ts>=? AND l.ts<=? AND l.{self._SEQ} = (SELECT m.{self._SEQ} FROM bars_log m"
+               f" WHERE m.symbol=l.symbol AND m.timeframe=l.timeframe AND m.ts=l.ts AND m.ingest_time<=?"
+               f" ORDER BY m.ingest_time DESC, m.{self._SEQ} DESC LIMIT 1)")
         args = [symbol, timeframe, start or "", end or "￿", asof]
         if limit is None:
             sql += " ORDER BY l.ts"
         else:
-            sql = f"SELECT * FROM ({sql} ORDER BY l.ts DESC LIMIT ?) ORDER BY ts"
+            sql = f"SELECT * FROM ({sql} ORDER BY l.ts DESC LIMIT ?) t ORDER BY ts"
             args.append(int(limit))
         with self._lock:
             return [dict(r) for r in self.db.execute(sql, args).fetchall()]
@@ -205,12 +258,12 @@ class MarketStore:
                   limit: int | None = None) -> list[dict]:
         """Bars oldest first with the full row (symbol and timeframe included). `start` and `end` are inclusive text
         bounds on `ts`. With `limit`, the LAST `limit` bars of the range."""
-        sql = "SELECT * FROM bars WHERE symbol=? AND timeframe=? AND ts>=? AND ts<=?"
+        sql = f"SELECT {BAR_COLUMNS} FROM bars WHERE symbol=? AND timeframe=? AND ts>=? AND ts<=?"
         args = [symbol, timeframe, start or "", end or "￿"]
         if limit is None:
             sql += " ORDER BY ts"
         else:
-            sql = f"SELECT * FROM ({sql} ORDER BY ts DESC LIMIT ?) ORDER BY ts"
+            sql = f"SELECT * FROM ({sql} ORDER BY ts DESC LIMIT ?) t ORDER BY ts"
             args.append(int(limit))
         with self._lock:
             return [dict(r) for r in self.db.execute(sql, args).fetchall()]
@@ -220,16 +273,33 @@ class MarketStore:
             row = self.db.execute("SELECT MAX(ts) AS ts FROM bars WHERE symbol=? AND timeframe=?", (symbol, timeframe)).fetchone()
         return row["ts"]
 
+    def last_bar_source(self, symbol: str, timeframe: str = "1d") -> str | None:
+        """The provider that stored the latest version of the newest logged bar of `symbol` (its quality is the bars' quality)."""
+        with self._lock:
+            row = self.db.execute("SELECT source FROM bars_log WHERE symbol=? AND timeframe=?"
+                                  f" ORDER BY ts DESC, ingest_time DESC, {self._SEQ} DESC LIMIT 1", (symbol, timeframe)).fetchone()
+        return row["source"] if row else None
+
+    def bar_sources(self, symbol: str, timeframe: str, start: str, end: str) -> list[str]:
+        """Every provider that logged a version of a bar of `symbol` with `start <= ts <= end` (inclusive)."""
+        with self._lock:
+            rows = self.db.execute("SELECT DISTINCT source FROM bars_log WHERE symbol=? AND timeframe=? AND ts>=? AND ts<=?",
+                                   (symbol, timeframe, start, end)).fetchall()
+        return sorted(r["source"] for r in rows)
+
     # quotes -------------------------------------------------------------------------------------------------
     def append_quote(self, symbol: str, q: dict) -> None:
+        row = (symbol, q["ts"], q["source"], q.get("price"), q.get("bid"), q.get("ask"), q.get("volume"), q.get("prev_close"))
         with self._lock, self.db:
-            self.db.execute("INSERT OR REPLACE INTO quotes (symbol, ts, source, price, bid, ask, volume, prev_close)"
-                            " VALUES (?,?,?,?,?,?,?,?)", (symbol, q["ts"], q["source"], q.get("price"), q.get("bid"),
-                                                          q.get("ask"), q.get("volume"), q.get("prev_close")))
+            self._upsert_quote(row)
+
+    def _upsert_quote(self, row) -> None:
+        self.db.execute("INSERT OR REPLACE INTO quotes (symbol, ts, source, price, bid, ask, volume, prev_close)"
+                        " VALUES (?,?,?,?,?,?,?,?)", row)
 
     def last_quote(self, symbol: str) -> dict | None:
         with self._lock:
-            row = self.db.execute("SELECT * FROM quotes WHERE symbol=? ORDER BY ts DESC, source LIMIT 1", (symbol,)).fetchone()
+            row = self.db.execute(f"SELECT {QUOTE_COLUMNS} FROM quotes WHERE symbol=? ORDER BY ts DESC, source LIMIT 1", (symbol,)).fetchone()
         return dict(row) if row else None
 
     def summary(self) -> list[dict]:
@@ -256,7 +326,7 @@ class MarketStore:
             raise ValueError("a setting change needs an actor and a reason")
         new = json.dumps(value, sort_keys=True)
         stamp = fmt_time(self.clock.now())
-        with self._lock:
+        with self._lock, self.db:
             r = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
             if r is not None and r["value"] == new:
                 return False
@@ -265,14 +335,13 @@ class MarketStore:
                             (key, new, stamp))
             self.db.execute("INSERT INTO settings_history (at, actor, reason, key, old_value, new_value) VALUES (?,?,?,?,?,?)",
                             (stamp, actor, reason, key, r["value"] if r else None, new))
-            self.db.commit()
             return True
 
     # provider health ----------------------------------------------------------------------------------------
     def record_source_health(self, source: str, ok: bool, detail: str, at: datetime) -> None:
         stamp = fmt_time(at)
         detail = clean_text(detail)
-        with self._lock:
+        with self._lock, self.db:
             prev = self.db.execute("SELECT consecutive_failures, last_ok_at FROM source_health WHERE source=?",
                                    (source,)).fetchone()
             fails = 0 if ok else (prev["consecutive_failures"] + 1 if prev else 1)
@@ -282,7 +351,6 @@ class MarketStore:
                 "ON CONFLICT(source) DO UPDATE SET ok=excluded.ok, detail=excluded.detail, at=excluded.at, "
                 "last_ok_at=excluded.last_ok_at, consecutive_failures=excluded.consecutive_failures",
                 (source, 1 if ok else 0, detail, stamp, last_ok, fails))
-            self.db.commit()
 
     def source_health(self) -> list[dict]:
         with self._lock:

@@ -33,9 +33,11 @@ class ProviderConfig:
 
 
 class Scheduler:
-    def __init__(self, store, fetcher, clock, providers, watchlist=None, levels=None, *, rng=random.random):
+    def __init__(self, store, fetcher, clock, providers, watchlist=None, levels=None, futures=None, *, rng=random.random):
         self.store, self.fetcher, self.clock = store, fetcher, clock
         self._providers, self._watchlist, self._levels, self._rng = providers, watchlist, levels, rng
+        self._futures = futures                  # callable (or value): futures.plan(store, now) or None
+        self._bars_day: dict[str, str] = {}      # futures bars: the local date they last succeeded for
         self._due: dict[str, object] = {}        # provider -> next due datetime
         self._failures: dict[str, int] = {}
 
@@ -66,7 +68,47 @@ class Scheduler:
         symbols = self._watch()
         reports = {cfg.name: self.run_provider(cfg, symbols) for cfg in self.due()}
         reports.update({f"level:{p['name']}": self.run_level(p) for p in self.due_levels()})
+        reports.update(self.run_futures())
         return reports
+
+    def _futures_plan(self) -> dict | None:
+        try:
+            plan = self._futures(self.clock.now()) if callable(self._futures) else self._futures
+        except Exception as e:      # a broken futures setting must not stop stocks; it shows up as failing health
+            try:
+                self.store.record_source_health("futures:plan", False, f"{type(e).__name__}: {e}", self.clock.now())
+            except Exception:
+                pass
+            return None
+        return plan or None
+
+    def run_futures(self, force: bool = False) -> dict[str, Report]:
+        """The overnight futures schedule (futures.plan). Quotes: inside the user's window, every `interval_s`. Bars: once per
+        local date, from `bars_at` on, retried at the interval until one run works. `force` (collect once) ignores window and
+        clock and runs both kinds now."""
+        plan, out = self._futures_plan(), {}
+        if plan is None:
+            return out
+        now = self.clock.now()
+        for kind, key, kinds in (("quotes", "futures:quotes", ("quote",)), ("bars", "futures:bars", ("bars",))):
+            if kind == "quotes":
+                ready = plan["in_window"]
+            else:
+                ready = plan["bars_due"] and self._bars_day.get(key) != plan["local_date"]
+            if not force and not (ready and self._due.get(key, now) <= now):
+                continue
+            try:
+                provider = make_provider(plan["adapter"])
+                rep = collect(plan["symbols"], self.store, provider, self.fetcher, self.clock,
+                              backfill_days=plan.get("backfill_days"), kinds=kinds)
+            except FeedError as e:
+                rep = Report(symbols_failed=1, errors=[str(e)])
+            rep.provider = key
+            if kind == "bars" and rep.symbols_ok:      # a contract that fails (not listed yet) is reported, not retried all day for the rest
+                self._bars_day[key] = plan["local_date"]
+            self._finish(key, plan["interval_s"], rep, plan["symbols"], now)
+            out[key] = rep
+        return out
 
     def collect_once(self, symbols=None, level=None) -> dict[str, Report]:
         """Run now, ignoring the schedule (the CLI's `collect once`). Default: every enabled provider on the watchlist
@@ -80,6 +122,7 @@ class Scheduler:
         reports = {c.name: self.run_provider(c, symbols, not symbols_given) for c in self._configs() if c.enabled and (c.interval_s > 0 or symbols_given)}
         if not symbols_given:
             reports.update({f"level:{p['name']}": self.run_level(p) for p in self._level_plans()})
+            reports.update(self.run_futures(force=True))
         return reports
 
     def run_level(self, plan: dict) -> Report:

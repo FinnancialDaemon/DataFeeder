@@ -18,8 +18,8 @@ The API is read-only. There is no write route (every other method is 405). Its s
 | TLS | None on loopback. `make_server` refuses a non-loopback bind without a TLS context (`ConfigError`); the daemon has no option to give one. Use a private tunnel. |
 | Format | JSON, `Content-Type: application/json`, every response `Cache-Control: no-store` |
 | Start / stop | `datafeeder start` / `datafeeder stop` (background, pidfile + log), `datafeeder run` or `python -m datafeeder` (foreground), `python -m datafeeder --instance paper --home DIR [--port N]`. |
-| Data location | `--home DIR` or env `DATAFEEDER_HOME` (default `~/.datafeeder`); `--instance NAME` or env `DATAFEEDER_INSTANCE` (default `default`). Files: `<home>/instances/<name>/market.db`, `datafeeder-auth.db`, `run/datafeeder.pid`, `logs/datafeeder.log`. |
-| Liveness | `GET /v1/health` returns `"status": "ready"`. The daemon exits 1 if `market.db` cannot be opened or the port is taken, and refuses to start when its pidfile names a live process. |
+| Data location | `--home DIR` or env `DATAFEEDER_HOME` (default `~/.datafeeder`); `--instance NAME` or env `DATAFEEDER_INSTANCE` (default `default`). Files: `<home>/instances/<name>/market.db`, `datafeeder-auth.db`, `run/datafeeder.pid`, `logs/datafeeder.log`; with the optional PostgreSQL backend (`datafeeder db use postgres`, see `datafeeder.md`) prices and tokens are in that database instead and the API contract is unchanged. |
+| Liveness | `GET /v1/health` returns `"status": "ready"`. The daemon exits 1 if its database (`market.db`, or PostgreSQL when chosen) cannot be opened, if another collector holds the PostgreSQL write lock, or the port is taken, and refuses to start when its pidfile names a live process. |
 
 A caller should not use a proxy for loopback.
 
@@ -49,7 +49,9 @@ Tokens from another system (`nf_...` NewsFeeder, `tk_...` trading) are not recog
 - Only GET. Any other method on a known path: **405** `method_not_allowed` with `Allow: GET`. Unknown path: **404** `not_found`.
 - A request body is never used. Declared `Content-Length` over 4096 bytes: **413**; a bad one: **400** (HTTP layer only).
 - Unknown query parameters are refused: **422** `unknown_parameter` (routes with no parameters refuse any).
-- Symbols: trimmed, upper-cased, must match `^[A-Z][A-Z0-9.-]{0,9}$`, else **422** `invalid_field`. (Lower case in the request is accepted and normalised.)
+- Symbols: trimmed, upper-cased, must match `^[A-Z][A-Z0-9.-]{0,9}$` (stock symbols, unchanged), else **422** `invalid_field`. (Lower case in the request is accepted and normalised.)
+  Futures symbols are the other accepted form: `ROOT:FUT:YYYY-MM` (a raw contract, e.g. `ES:FUT:2026-12`) and `ROOT:FUT:front` (an alias, see
+  `GET /v1/bars/{symbol}`); root 1-6 characters (letter, then letters or digits), month 01-12. The colons may be sent percent-encoded (`%3A`; the MCP tools do).
 - Dates (`start`, `end`): exactly `YYYY-MM-DD` and a real calendar date; both inclusive; `start` after `end` is 422.
 - `timeframe`: only `1d`; anything else is 422 (the parameter is optional, default `1d`).
 - `limit`: whole number 1 to **5000**, optional (no default); when given, the response holds the **last N** bars of the range.
@@ -124,6 +126,20 @@ Rows of a database that predates the log are seeded once with `source: "migrated
 so their true first-seen time is unknown: an `asof` earlier than the migration returns nothing for them (history is not
 fabricated). `asof` only filters the log; it is a read, and no route writes.
 
+**Futures (`ROOT:FUT:YYYY-MM`, `ROOT:FUT:front`).** Equity-index futures (ES, NQ, YM, RTY, any root the person configures) are stored as raw
+contracts in the same `bars` and `quotes` tables; the alias is never stored. A raw contract reads exactly like a stock symbol and needs
+no configuration (data of a removed instrument stays readable). `ROOT:FUT:front` is resolved **on read** to the raw contract that is the
+front one today (the date at the instrument's time zone), by the person's roll rule: the next contract takes over `roll_days` days before
+the current one's expiry (`futures.roll_days`, set at the CLI, **no default**). The reply names what it used:
+`"symbol": "ES:FUT:front"` (as asked), `"resolved_symbol": "ES:FUT:2026-12"`, `"resolved_on": "2026-11-09"`, `"roll_days": 8`,
+`"resolved_expiry": "2026-12-18"`; the same four extra fields appear on `GET /v1/quotes/{symbol}` for an alias (a raw contract or a
+stock adds nothing). The alias is **not a continuous or back-adjusted series**: it returns the bars of the current front contract
+only, so bars across a roll are not comparable and a past date does not show the contract that was front then. Alias errors: **409**
+`front_unresolved` when no roll days are set (the person must run `futures roll-days set N`; name a contract meanwhile), **404**
+`not_found` when the root is not a configured instrument. Futures data is raw: no change, gap or indicator fields. Its `quality` is
+`unofficial` or `delayed` (section 5), never real time. Overnight quotes arrive only inside the window the person scheduled; daily bars
+are what the provider returns as daily bars, which is not necessarily the official settlement.
+
 ### GET /v1/bars (batch)
 
 | Parameter | Type | Rule |
@@ -135,7 +151,9 @@ fabricated). `asof` only filters the log; it is a read, and no route writes.
 {"timeframe": "1d", "bars": {"NVDA": [{"ts": "...", "open": 0, "high": 0, "low": 0, "close": 0, "volume": 0}], "ZZZ": []}}
 ```
 
-Keys appear in request order (after upper-casing and de-duplicating). A symbol with nothing stored maps to `[]`. If the
+Keys appear in request order (after upper-casing and de-duplicating). A symbol with nothing stored maps to `[]`. Futures aliases are
+keyed as asked and, when any is present, the answer adds `"resolved": {"ES:FUT:front": "ES:FUT:2026-12"}`; an unresolvable alias fails the
+whole request (409 / 404 as above). If the
 answer would exceed **200,000** bars in total the request is **422** `invalid_field` (narrow it with `start`/`limit`).
 
 ### GET /v1/quotes/{symbol}
@@ -148,6 +166,27 @@ No parameters. The most recent stored quote (latest `ts`):
 
 `bid`, `ask`, `volume`, `prev_close` may be `null`. No stored quote: **404** `not_found`. `ts` is the provider's time text (for
 Cboe the exchange's local time without a zone), not UTC.
+
+### GET /v1/futures
+
+The futures set-up the person chose at the CLI (`datafeeder futures ...`), read-only. No parameters.
+
+```json
+{"instruments": [{"root": "ES", "months": [3, 6, 9, 12], "multiplier": 50.0, "expiry_rule": "third_friday", "contracts": 2,
+   "tz": "America/New_York", "session": "...", "name": "...",
+   "contracts_collected": [{"symbol": "ES:FUT:2026-12", "year": 2026, "month": 12, "expiry": "2026-12-18"}],
+   "front": {"symbol": "ES:FUT:2026-12", "expiry": "2026-12-18", "resolved_on": "2026-11-09"}}],
+ "roll_days": 8, "front_resolvable": true,
+ "schedule": {"provider": "...", "interval_s": 600.0, "start": "18:00", "end": "09:30", "tz": "America/New_York", "days": [6, 0, 1, 2, 3], "bars_at": "18:10"},
+ "collecting": true, "not_collecting_because": [], "data_quality": "unofficial", "quality": "n/a"}
+```
+
+`roll_days` is `null` (and `front_resolvable` false, every `front` null) until the person sets it; `schedule` is `null` until set (nothing is
+collected). `days` are weekdays (Monday 0) on which an overnight window STARTS; `start` later than `end` means overnight; `bars_at` is the
+local time of the once-a-day daily-settlement fetch (`null`: none scheduled). `contracts_collected` are the next `contracts` contracts
+whose expiry is today or later. `collecting` is true only with a schedule, a stored and enabled provider whose adapter serves futures, and at
+least one instrument; otherwise `not_collecting_because` says why. `data_quality` is the quality of the schedule's provider; `quality` of
+this configuration answer is `n/a`. Multipliers, cycles and sessions are the person's data (the shipped ones are labelled "example, not a recommendation").
 
 ### GET /v1/lists
 
@@ -202,9 +241,10 @@ Every JSON body, success or error, carries:
 |---|---|
 | `as_of` | server time of the answer (ISO, UTC offset) |
 | `provider` | always `"datafeeder"` |
-| `quality` | `"delayed"` for data from a delayed provider (Cboe), else `"n/a"`. For a quote, the quality of its `source`; for bars and symbols, `"delayed"` when any provider that has run is a delayed one (bars store no per-row source). Errors, health: `"n/a"`. |
+| `quality` | `"delayed"` for data from a delayed provider (Cboe), `"unofficial"` for a free source with no exchange licence or guarantee, else `"n/a"`. For a quote, the quality of its `source`; for stock bars and symbols, `"delayed"` when any provider that has run is a delayed one. For futures bars it is the quality of the provider recorded in the point-in-time log (`bars_log.source`) for the newest bar, worst of that and the last quote's source, and never better than `"delayed"` for futures (a provider declaring `realtime` is reported `delayed`) and `"unofficial"` when the provider is unknown. An answer that mixes sources (batch, `/v1/symbols`) takes the worst: `unofficial` over `delayed` over `n/a`. Errors, health, configuration: `"n/a"`. |
 
-`delayed` means about 15 minutes late: research grade, not for execution.
+`delayed` means about 15 minutes late. `unofficial` means a free source that may be late, incomplete or not the official settlement.
+Both are research grade, not for execution; neither is real time.
 
 ## 6. Errors
 
@@ -221,10 +261,11 @@ Every refusal has the same body, plus `as_of`, `provider`, `quality`:
 | 400 | `bad_request` | bad `Content-Length` (HTTP layer; body has no `as_of`) |
 | 401 | `unauthenticated` | missing, malformed, unknown, wrong, revoked or expired token |
 | 403 | `forbidden` | token lacks `read` |
-| 404 | `not_found` | unknown route, or no stored quote |
+| 404 | `not_found` | unknown route, no stored quote, or a futures alias for a root that is not configured |
+| 409 | `front_unresolved` | `ROOT:FUT:front` asked while no roll days are set (the person sets them at the CLI) |
 | 405 | `method_not_allowed` | any method other than GET (header `Allow: GET`) |
 | 413 | `body_too_large` | declared body over 4096 bytes (HTTP layer; body has no `as_of`) |
-| 422 | `invalid_field` | bad symbol/date/limit/timeframe/symbols list, `start` after `end`, batch over 200,000 bars |
+| 422 | `invalid_field` | bad symbol (stock or futures form)/date/limit/timeframe/symbols list, `start` after `end`, batch over 200,000 bars |
 | 422 | `unknown_parameter` | a query parameter the route does not take |
 | 429 | `too_many_failures` | 10 failed token attempts from one address in a minute |
 | 429 | `rate_limited` | more than 120 requests per minute from one token |
@@ -249,6 +290,9 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/bars/NVDA?start=2026-01-01&end=
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/bars?symbols=NVDA,SOXX,SPY&limit=250"
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/bars/NVDA?limit=5&asof=2026-11-03T12:00:00Z"   # point-in-time
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/quotes/NVDA"
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/bars/ES:FUT:2026-12?limit=5"      # a raw futures contract
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/bars/ES:FUT:front?limit=5"        # resolved on read; 409 until roll days are set
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/futures"
 
 # refusals
 curl -s "$BASE/symbols"                                          # 401 unauthenticated
@@ -277,13 +321,16 @@ re-read by the scheduler on every tick (no restart needed):
 | `allowed_domains` | hosts the fetcher may reach (empty = nothing fetched) |
 | `watchlist` | symbols to collect (legacy flat list, shown as the list `default`) |
 | `contact` | e-mail address put in the User-Agent (env `DATAFEEDER_CONTACT` overrides) |
+| `futures.instruments` | `{ROOT: {root, months, multiplier, expiry_rule, contracts, tz, session, name}}` (none by default) |
+| `futures.roll_days` | whole number 0-90: front rolls to the next contract this many days before expiry (unset by default) |
+| `futures.schedule` | `{provider, interval_s, start, end, tz, days, bars_at}`: the overnight quote window and daily bars time (unset by default) |
 
 Lists and levels have their own tables in `market.db` (`levels`, `lists`, `list_members`, `lists_history`), also CLI-only:
 a level is `(name, provider, kind bars|quotes, timeframe, interval_s, max_symbols, description)`; a list is `(name, level, description)`
 with members that are never deleted (removing sets `removed_at`). Nothing ships enabled: the example levels (`scan`, `frequent`,
 `hot`; "example, not a recommendation") have no interval and are adopted with `levels adopt NAME`.
 
-**Who writes: the person at the CLI** (`datafeeder providers|domains|watch|lists|levels|contact ...`, actor `user:cli`, every change a
+**Who writes: the person at the CLI** (`datafeeder providers|domains|watch|lists|levels|futures|contact ...`, actor `user:cli`, every change a
 `settings_history` row). **There is no write API by design.** Nothing is enabled by default and there is no default interval;
 the shipped example (`cboe`) is labelled "example, not a recommendation".
 
@@ -295,10 +342,21 @@ the shipped example (`cboe`) is labelled "example, not a recommendation".
    `domains allow cdn-api.cboe.com`).
 3. `datafeeder collect once SYMBOL` (or wait for the next tick), then `datafeeder bars SYMBOL`, `GET /v1/bars/SYMBOL`.
 
+## 11b. How to add a futures instrument
+
+1. `datafeeder futures adopt ES` (a shipped example, "example, not a recommendation") or `futures add ROOT --months 3,6,9,12 --multiplier 50
+   --expiry-rule third_friday --contracts 2 --tz America/New_York [--session TEXT]`; any root can be added (YM, RTY, ...). Check the spec against the exchange.
+2. `datafeeder futures roll-days set N` (needed only to read `ROOT:FUT:front`; collection names raw contracts).
+3. Enable a provider whose adapter serves futures and allow its host (`providers enable NAME`, `domains allow HOST`). No such provider is shipped or enabled.
+4. `datafeeder futures schedule set --provider NAME --interval 600 --start 18:00 --end 09:30 --tz America/New_York --days sun,mon,tue,wed,thu [--bars-at 18:10]`.
+5. `datafeeder futures list` shows the contracts collected, today's front and why it is idle if it is; `collect once` fetches now regardless of the window;
+   then `GET /v1/bars/ES:FUT:front`. Futures symbols cannot be put in `watch` or `lists`.
+
 ## 12. Stability
 
 This is **v1**. Within `/v1` changes are additive only: new routes, new optional query parameters, new response fields.
 Existing routes, parameters, field names, `code` values and status codes will not be removed or change meaning; a breaking
 change would be `/v2`. Consumers must ignore response fields they do not know. `reason` text is not part of the contract.
-The token shape is not part of the contract; treat a token as an opaque string. Planned additive changes: more `timeframe`
+The token shape is not part of the contract; treat a token as an opaque string. The futures symbol forms, the `/v1/futures` route, the `resolved*` fields, the `resolved` map, the 409 `front_unresolved` code and the `unofficial` quality value are additive
+(stock symbols and their responses are unchanged); readers must treat an unknown `quality` value as no better than `unofficial`. Planned additive changes: more `timeframe`
 values, a per-bar `source`.

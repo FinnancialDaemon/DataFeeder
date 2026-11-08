@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from datafeeder.errors import FeedError
-from datafeeder.fetch import check_symbol
+from datafeeder import futures
 from datafeeder import settings
 from datafeeder.store import MarketStore
 
@@ -59,7 +59,7 @@ def collect(symbols, store: MarketStore, provider, fetcher, clock, *, backfill_d
     start = (now - timedelta(days=int(backfill_days))).date().isoformat() if backfill_days else None
     for raw in symbols:
         try:
-            sym = check_symbol(raw)
+            sym = futures.check_collectable(raw)
         except FeedError as e:
             report.errors.append(str(e))
             report.symbols_failed += 1

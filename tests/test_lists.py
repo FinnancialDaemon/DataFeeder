@@ -40,10 +40,8 @@ class Fetcher:
 
 
 @pytest.fixture
-def store(tmp_path):
-    s = MarketStore(tmp_path / "market.db", FakeClock(T0))
-    yield s
-    s.close()
+def store(store_kind, make_store):
+    return make_store(store_kind, FakeClock(T0))
 
 
 def enable_cboe(store, **kw):

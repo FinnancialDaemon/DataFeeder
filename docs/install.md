@@ -4,11 +4,12 @@ Two scripts at the repo root. Both are plain bash, safe to re-run, and never use
 
 ## install.sh
 
-    ./install.sh [--no-mcp] [--with-tests] [--python PATH] [--dry-run] [-h]
+    ./install.sh [--no-mcp] [--with-postgres] [--with-tests] [--python PATH] [--dry-run] [-h]
 
 | Flag | Effect |
 |---|---|
 | `--no-mcp` | skip `requirements-mcp.lock` and the `[mcp]` extra |
+| `--with-postgres` | also install `requirements-postgres.lock` and the `[postgres]` extra (psycopg 3 and its pool). Only needed to use PostgreSQL; it installs no server |
 | `--with-tests` | also install the `[test]` extra (pytest, respx) |
 | `--python PATH` | use this Python 3.12 instead of `python3.12` from PATH |
 | `--dry-run` | print the steps, change nothing |
@@ -36,6 +37,10 @@ the run with a message and no partial change.
 
 | Step flag (repeatable ones marked *) | CLI call |
 |---|---|
+| `--backend sqlite\|postgres` | `db use ...`, done **first** (settings are stored in the active backend). Not choosing leaves SQLite and writes nothing; `sqlite` is recorded explicitly |
+| `--pg-dsn-file PATH` | postgres: the connection string (one line) is read from this file and handed to the CLI on stdin, which saves it to `<home>/secrets/postgres-<instance>.dsn` (mode 600). Without it the saved one is used. Never printed, never on a command line |
+| `--pg-create-database`, `--pg-timescaledb` | `db prepare ...`: create the database if missing / enable TimescaleDB if the server has it; only if asked and permitted |
+| `--db-migrate` | `db migrate --from sqlite --to postgres` (verified copy; SQLite is kept; refused if PostgreSQL already has data) |
 | `--allow-domain HOST` * | `domains allow HOST` (the real Cboe host is `cdn-api.cboe.com`) |
 | `--enable-provider NAME:SECONDS[:BACKFILL_DAYS]` * | `providers enable NAME [--interval SECONDS] [--backfill-days N]` |
 | `--watch SYMBOL` * | `watch add SYMBOL` |
@@ -44,6 +49,12 @@ the run with a message and no partial change.
 | `--start` | `start`, then checks `GET /v1/health` |
 | `--register-mcp` / `--register-mcp-run` | prints `claude mcp add datafeeder -- <abs>/.venv/bin/datafeeder [--home .. --instance ..] mcp --token-file PATH`; the `-run` form also executes it when `claude` is on PATH |
 | `--collect-once` | `collect once`: **the only step that uses the network** (explicit flag, or a `y` in interactive mode) |
+
+Interactive mode asks for the backend first (empty = skip, stays SQLite). If you answer `postgres` it asks for the connection
+string (hidden input; empty uses the saved one, or skips), then whether to create the database, enable TimescaleDB and copy the
+SQLite data. The steps run in this order: prepare, connection test (a failure stops the run before anything else changes),
+`db use postgres`, migrate. The connection to your PostgreSQL is the only network use besides `--collect-once`, and only when you
+choose PostgreSQL. After switching, restart a running daemon.
 
 The token is written to its file (mode 600) and never printed. The wizard ends with `datafeeder status` and the exact
 commands to run the daemon, collect once and read bars.
@@ -60,6 +71,15 @@ Delete `.venv` (and the repo if you like) and the data home (`~/.datafeeder`, or
   Create the token with `--token-file PATH`, keep the file outside any repo, and let the reader read the file at run time:
   `curl -H "Authorization: Bearer $(cat ~/.datafeeder/secrets/datafeeder.token)" http://127.0.0.1:8703/v1/bars/NVDA?limit=20`.
   Tokens expire (30 days by default, 90 at most): renew with `datafeeder tokens rotate NAME`.
+
+## PostgreSQL by hand
+
+    ./install.sh --with-postgres
+    printf '%s\n' 'postgresql://USER:PASSWORD@HOST:5432/DBNAME' | .venv/bin/datafeeder db use postgres --dsn-stdin
+    .venv/bin/datafeeder db migrate --from sqlite --to postgres      # optional: copy what SQLite holds
+    .venv/bin/datafeeder db status
+
+Back to SQLite: `datafeeder db use sqlite` (the PostgreSQL data stays where it is).
 
 ## Tests
 

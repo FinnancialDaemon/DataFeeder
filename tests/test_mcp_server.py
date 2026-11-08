@@ -57,7 +57,7 @@ def test_exactly_the_read_tools_are_listed():
             return await client.list_tools()
     names = sorted(t.name for t in asyncio.run(go()).tools)
     assert names == sorted(["get_bars", "get_many_bars", "get_quote", "list_symbols", "get_datafeeder_health", "get_adjustments",
-                            "list_lists", "get_list", "list_levels"])
+                            "list_lists", "get_list", "list_levels", "list_futures"])
     assert names == sorted(t.name for t in mcp_server.TOOLS)
     assert not [n for n in names if n.startswith(("add_", "set_", "delete_", "enable_", "create_", "place_", "approve", "write_"))]
 
@@ -286,3 +286,44 @@ def test_get_adjustments_is_one_get_route():
     call(rest_with(handler), "get_adjustments", {"symbol": "NVDA", "limit": 5})
     assert seen == {"path": "/v1/adjustments", "params": {"symbol": "NVDA", "limit": "5"}}
     assert error(rest_with(handler), "get_adjustments", {"limit": 0})
+
+
+# ---- futures through the tools -------------------------------------------------------------------------------------
+def test_futures_symbols_are_percent_encoded_and_list_futures_is_one_get_route():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.raw_path.decode(), dict(request.url.params)))
+        return httpx.Response(200, json={"instruments": [], "quality": "n/a"})
+    call(rest_with(handler), "get_bars", {"symbol": "ES:FUT:front", "limit": 1})
+    call(rest_with(handler), "list_futures")
+    assert seen[0][0].startswith("/v1/bars/ES%3AFUT%3Afront") and seen[1] == ("/v1/futures", {})
+
+
+def test_end_to_end_futures_front_alias_and_errors(tmp_path):
+    from datafeeder import futures
+    clock = FakeClock(datetime(2026, 11, 9, 11, 0, tzinfo=timezone.utc))
+    store = MarketStore(tmp_path / "market.db", clock)
+    store.append_bars("ES:FUT:2026-12", "1d", [bar("2026-11-06", 7402.0)], source="fakefut")
+    futures.adopt_example(store, "ES", actor="t", reason="t")
+    auth = AuthStore(tmp_path / "auth.db", clock)
+    token = auth.create("mcp", ["read"])[1]
+    auth.close()
+    server = df_api.make_server(FeederContext(store, tmp_path / "auth.db", clock))
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    try:
+        rest = mcp_server.RestClient(f"http://127.0.0.1:{server.server_address[1]}", token)
+        assert "front_unresolved" in error(rest, "get_bars", {"symbol": "ES:FUT:front"})          # no roll days yet: a clear refusal
+        raw = json.loads(text(call(rest, "get_bars", {"symbol": "ES:FUT:2026-12"})))
+        assert raw["bars"][0]["close"] == 7402.0 and raw["quality"] == "unofficial"
+        futures.set_roll_days(store, 8, actor="t", reason="t")
+        alias = json.loads(text(call(rest, "get_bars", {"symbol": "ES:FUT:front"})))
+        assert alias["resolved_symbol"] == "ES:FUT:2026-12" and alias["bars"] == raw["bars"]
+        view = json.loads(text(call(rest, "list_futures")))
+        assert view["roll_days"] == 8 and view["instruments"][0]["front"]["symbol"] == "ES:FUT:2026-12"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        store.close()

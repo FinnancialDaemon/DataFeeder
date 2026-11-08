@@ -10,15 +10,17 @@ from datafeeder.store import MarketStore, clean_text
 pytestmark = pytest.mark.unit
 
 
+LOG_COLS = "symbol, timeframe, ts, ingest_time, source, open, high, low, close, volume"
+
+
 def bar(ts, close=10.0, **kw):
     return {"ts": ts, "open": close - 1, "high": close + 1, "low": close - 2, "close": close, "volume": 100.0, **kw}
 
 
 @pytest.fixture
-def store(tmp_path):
-    s = MarketStore(tmp_path / "market.db", FakeClock())
-    yield s
-    s.close()
+def store(store_kind, make_store):
+    """The shared suite below runs on every backend (Postgres only when DATAFEEDER_TEST_PG_DSN is set)."""
+    return make_store(store_kind, FakeClock())
 
 
 def test_append_is_idempotent_and_the_last_bar_can_be_revised(store):
@@ -58,7 +60,7 @@ def test_quotes_last_and_idempotent(store):
     store.append_quote("AAA", dict(q, ts="2026-01-05T12:30:00", price=11.5))
     assert store.last_quote("AAA")["price"] == 11.5
     assert store.last_quote("NOPE") is None
-    store.append_quote("BBB", {"ts": "t", "source": "x", "price": 1.0})                 # optional fields may be missing
+    store.append_quote("BBB", {"ts": "2026-01-06T10:00:00", "source": "x", "price": 1.0})                 # optional fields may be missing
     assert store.last_quote("BBB")["bid"] is None
 
 
@@ -152,7 +154,7 @@ def test_the_database_is_plain_sqlite_with_the_old_bars_schema(tmp_path):
 
 
 def _log(store):
-    return [dict(r) for r in store.db.execute("SELECT * FROM bars_log ORDER BY rowid")]
+    return [dict(r) for r in store.db.execute(f"SELECT {LOG_COLS} FROM bars_log ORDER BY {store._SEQ}")]
 
 
 def test_old_db_gets_bars_log_seeded_as_migrated(tmp_path):
@@ -205,3 +207,41 @@ def test_asof_returns_the_version_known_then(store):
     assert store.read_bars_asof("AAA", "1d", datetime(2026, 1, 1, tzinfo=timezone.utc)) == []
     assert [b["ts"] for b in store.read_bars_asof("AAA", "1d", store.clock.now(), limit=1)] == ["2026-01-05"]
     assert [b["ts"] for b in store.read_bars_asof("AAA", "1d", store.clock.now(), start="2026-01-05")] == ["2026-01-05"]
+
+
+def test_a_readonly_sqlite_store_creates_nothing_and_cannot_write(tmp_path):
+    """Migration opens its source read-only: an old-schema file gets no new tables, no WAL switch, no byte changed."""
+    import sqlite3
+    from datafeeder.errors import ConfigError
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE bars (symbol TEXT, timeframe TEXT, ts TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+    con.commit()
+    con.close()
+    before = path.read_bytes()
+    s = MarketStore(path, readonly=True)
+    try:
+        assert s.db.execute("SELECT COUNT(*) FROM bars").fetchone()[0] == 0
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            s.db.execute("DELETE FROM bars")
+        s.check_writer_lock()                                            # no lock on SQLite: a no-op
+    finally:
+        s.close()
+    assert path.read_bytes() == before and sorted(p.name for p in tmp_path.glob("old.db*")) == ["old.db"]
+    with pytest.raises(ConfigError, match="no SQLite database"):
+        MarketStore(tmp_path / "missing.db", readonly=True)
+    assert not (tmp_path / "missing.db").exists()
+
+
+def test_open_store_passes_readonly_to_sqlite(temp_home):
+    from datafeeder import dbconfig
+    from datafeeder.config import get_instance
+    inst = get_instance("ro", temp_home)
+    dbconfig.open_store(inst).close()
+    s = dbconfig.open_store(inst, readonly=True)
+    try:
+        import sqlite3
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            s.db.execute("DELETE FROM bars")
+    finally:
+        s.close()

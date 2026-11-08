@@ -1,7 +1,7 @@
 # datafeeder: price collection, store and read-only API (design note)
 
 Contract for other components (routes, fields, auth, errors): **`docs/datafeeder_api.md`**. MCP: `docs/mcp.md`.
-Status (2026-11-04): built, 159+ offline tests, checked once against the real Cboe endpoint (section "Real-endpoint check").
+Status (2026-11-08): built, 400+ offline tests (shared suites run on SQLite and PostgreSQL), futures added (no live futures provider),  checked once against the real Cboe endpoint (section "Real-endpoint check").
 
 ## Scope (decision 2026-11-04)
 datafeeder **only gets market prices**: it fetches daily bars and quote snapshots from the providers the user enables,
@@ -34,6 +34,7 @@ the scheduler, the API, the tokens and the MCP server are new (modelled on NewsF
   recommendation" and adopted only by `providers enable`.
 
 ## Storage: `market.db` (SQLite, WAL), own file
+(SQLite is the default backend; PostgreSQL is optional, see the next section but one.)
 - `bars (symbol, timeframe, ts, open, high, low, close, volume)` primary key `(symbol, timeframe, ts)`: **the exact layout of
   the old series store**, so an existing `series/market.db` opens as is (a test opens one with a `news` table and leaves it
   alone). `ts` of a daily bar is the ISO date as the provider gave it. Writes are `INSERT OR REPLACE`, so the same fetch can
@@ -64,6 +65,45 @@ the scheduler, the API, the tokens and the MCP server are new (modelled on NewsF
   name); `detail` is a short cleaned summary.
 - `settings`, `settings_history`: the user's choices and a row for every change (actor `user:cli`, reason).
 - Plain SQLite: any tool can read it (a test reads it with a bare `sqlite3` connection). No live mount on a cloud drive.
+
+## Optional PostgreSQL backend (decision 2026-11-08; `dbconfig.py`, `pgdb.py`, `pgstore.py`, `migrate.py`, `dbcmd.py`)
+- **One backend per instance, never both.** SQLite is the default and needs nothing. PostgreSQL (optionally with TimescaleDB)
+  is for several users or scale. Two implementations of the same store interface (`MarketStore` for SQLite,
+  `PostgresMarketStore`); no ORM. The code above the store (collector, lists, API, auth) is backend-blind: `pgdb.PgDb` gives
+  psycopg the small surface the SQLite code uses (`?` placeholders, rows by name, `with db:` as one transaction).
+- **Extra, not core:** `psycopg[binary]` 3 and `psycopg-pool`, pinned in `pyproject.toml` (`[postgres]`) and
+  `requirements-postgres.lock`; `./install.sh --with-postgres`. The core and its tests import neither (a test enforces it).
+- **Choosing:** `datafeeder db use sqlite|postgres` writes `<instance>/backend.json` (outside any database). The environment
+  variable `DATAFEEDER_DB_URL` overrides it (`postgresql://...` or `sqlite`), for tests and containers. It takes effect at the next
+  daemon/API/MCP start (the daemon says so when it is running). `datafeeder db status` shows the backend, its source, host,
+  port, database, user and schema, server version, TimescaleDB state and row counts; never the password.
+- **Connection string:** `<home>/secrets/postgres-<instance>.dsn`, mode 600 (a looser file is refused), or `DATAFEEDER_DB_URL`.
+  `db use postgres --dsn-stdin` (or `--dsn-file PATH`) reads it from stdin or a file, tests the connection first, then saves it;
+  it is never in a database, the repo, a log, an error, the API, or a command line. Errors pass through `dbconfig.scrub`.
+- **Schema per instance:** tables live in schema `datafeeder_<instance>` of the database, so instances do not collide.
+  Same tables and columns as SQLite with Postgres types (`REAL` is `DOUBLE PRECISION`; text keys use `COLLATE "C"` so ordering and
+  range reads match SQLite's bytewise comparison). Differences, all invisible to reads: `bars` and `quotes` carry one extra
+  column `ts_utc` (the instant of `ts`, a date being midnight UTC) that is part of their key and never returned; it exists so
+  TimescaleDB can partition them. A `ts` that is not an ISO date/time is refused on Postgres (SQLite stores any text).
+  `bars_log` has an identity column `seq` that plays the role of SQLite's `rowid` (insertion order breaks ties), so `asof` reads
+  give the same answers on both. If the `timescaledb` extension is installed in the database, `bars` and `quotes` become hypertables
+  (chunks of 1 year and 1 month) at the next start; otherwise they are plain tables. The extension is detected, never required, and
+  only `db prepare --timescaledb` (on request) creates it.
+- **Tokens:** with Postgres the `tokens` and `audit` tables are in the same schema; with SQLite they stay in
+  `datafeeder-auth.db`. Same code, same rules (hash only, audit without secrets).
+- **Single writer:** the daemon and `collect once` take a Postgres advisory lock (per database and schema) on a dedicated
+  connection; a second one exits 1 with "only one writer". The lock is released when the process ends. Settings commands at
+  the CLI are not collectors and run alongside a daemon, as with SQLite. The API serves through the connection pool and calls
+  only read methods (plus token audit).
+- **Migration:** `datafeeder db migrate --from sqlite --to postgres` (or the reverse) is a separate, explicit copy of every
+  table (prices, log, settings, lists, tokens), one transaction per target database, with a per-table row-count check before
+  commit (a mismatch writes nothing). The source is only read. A target holding rows is refused unless `--replace-target`
+  (which empties the target's tables first). Refused while the daemon runs.
+- **Optional server steps:** `db prepare --create-database` (when the database named in the string is missing and the role may
+  create it) and `--timescaledb`. No role is created; that is the DBA's job. Nothing here installs PostgreSQL.
+- **Tests:** the shared store, auth, lists and collector suites run on both backends. Postgres tests need
+  `DATAFEEDER_TEST_PG_DSN` (a local server; each test uses its own schema) and otherwise skip with that reason. Hypertable tests
+  also skip unless TimescaleDB is installed in that database.
 
 ## Providers (`providers.py`)
 A provider is a small class: `name`, `quality`, `timeframes`, `bars_request`, `parse_bars`, `quote_request`, `parse_quote`.
@@ -121,6 +161,32 @@ URL but never the query string. The symbol check (`^[A-Z][A-Z0-9.-]{0,9}$`) runs
   reserved list `default`. `lists adopt-watch NAME` moves it into a real list when the user is ready. There is no automatic copy,
   so there is a single source of truth and nothing is fetched twice by accident.
 
+## Equity-index futures (decision 2026-11-08; `futures.py`)
+Purpose: the overnight moves of ES and NQ (YM, RTY addable) hint at the next US stock open. datafeeder only stores the raw numbers; the analyst computes any change.
+- **Symbols.** `ES:FUT:2026-12` is a raw contract; `ES:FUT:front` is an alias resolved ON READ and never stored or collected. Stock symbols and `check_symbol` are unchanged;
+  futures symbols cannot go in `watch` or `lists` (the collector accepts a contract, refuses the alias). The alias is the current front contract's own bars, not a continuous or back-adjusted series.
+- **Storage.** Raw contracts in the existing `bars` and `quotes` tables (symbol is plain text): no schema change, so both backends and `db migrate` work as is. Instruments, roll days and the schedule
+  are settings (`futures.instruments`, `futures.roll_days`, `futures.schedule`; every change a `settings_history` row), CLI only (`datafeeder futures ...`), read-only through `GET /v1/futures` and the
+  `list_futures` tool.
+- **Specs are data.** Root, month cycle, multiplier, expiry rule (`third_friday`, the mechanism list `EXPIRY_RULES`), how many upcoming contracts to collect, time zone (decides "today" for expiry and roll) and a
+  session text. `futures examples` ships ES, NQ, YM, RTY on the quarterly Mar/Jun/Sep/Dec cycle, "example, not a recommendation"; check against the exchange. Any root can be added.
+- **Roll rule.** The next contract is front once `today >= expiry - roll_days`. `roll_days` is a CLI setting with no default; unset gives 409 `front_unresolved` with a message telling the person what to run.
+- **Schedule (no default).** Quotes every `interval_s` inside an overnight window (`start` later than `end`, e.g. 18:00 to 09:30 in a stated zone, on the weekdays where a window starts); daily bars once per local date from `bars_at`
+  (retried with backoff until one run works). The provider's own quote time is the key, so a repeated stale quote does not add rows. `collect once` ignores the window. Health rows: `futures:quotes`, `futures:bars`.
+  Contracts collected: the next `contracts` of each instrument whose expiry is today or later.
+- **Provider and quality.** Adapters that set `futures = True` can serve contracts (`ES:FUT:2026-12` is translated by the adapter; `futures.month_code` helps). Quality is stated honestly: `unofficial` (new value: free
+  source with no licence or guarantee) or `delayed`; never real time or execution grade. A mixed answer reports the worst; futures bars take the quality of the provider in `bars_log`.
+- **Provider investigation (2026-11-08, gentle one-off checks with curl; nothing enabled).**
+  - Yahoo chart endpoint (`query1.finance.yahoo.com/v8/finance/chart/ES=F`, `ESZ26.CME`, `NQZ26.CME`): HTTP 200 with daily OHLCV and `regularMarketPrice`/`regularMarketTime`. Undocumented, no official API; Yahoo's terms limit
+    automated access and the yfinance project says personal use only ([Yahoo terms](https://legal.yahoo.com/xw/en/yahoo/terms/otos/index.html)); the daily close is not guaranteed to be the official settlement; overnight bars could not be tested
+    (market closed at the time; a `1d`/`5m` request returned no timestamps). Not adopted.
+  - Stooq (`stooq.com/q/d/l/?s=es.f&i=d`): answers with a JavaScript proof-of-work page; unusable by a plain HTTP client.
+  - CME Group's own delayed-quotes JSON: the first request was answered "IP blocked, scraping prohibited by the Data Terms of Use"; CME forbids automated access. Not usable. Do not retry it.
+  - Conclusion: no free source is acceptable. **No live futures provider is enabled or shipped, and no futures host is in the example allow-list.** Tests use a fake adapter. IBKR or a licensed feed is the intended
+    provider (the interface is ready). An unofficial Yahoo adapter would be about 40 lines and is added only on the user's explicit decision.
+- **Not done.** Exchange holidays and half days are not modelled (the window runs on the weekdays given); no continuous or roll-adjusted series; a provider's daily bar may not be the official settlement; the time zone
+  lookup needs the system tz database (`zoneinfo`; no `tzdata` dependency was added); expiry is by rule, not a calendar of listed contracts; only the `third_friday` rule exists; no retention policy for overnight quotes.
+
 ## REST API, tokens, MCP
 See `datafeeder_api.md` and `mcp.md`. Same machinery as NewsFeeder: stdlib HTTP server on loopback, `Bearer df_<id>_<secret>`
 tokens (only the SHA-256 of the secret is stored, file mode 600, max 90 days, rotation with grace, audit table), per-token rate
@@ -134,8 +200,10 @@ Daemon started, REST read with curl and a token from `tokens create --file`, all
 Finding: `cdn.cboe.com` now redirects (307) to `cdn-api.cboe.com` (see Providers).
 
 ## Not done
+- PostgreSQL: hypertable conversion is written to the TimescaleDB API but was only run against plain PostgreSQL; no role
+  creation; no read replica routing; a database shared by several instances is separated by schema only.
 - No intraday timeframes, no adjusted prices, no corporate-action handling; `timeframe` is `1d` only.
-- Only the Cboe delayed adapter. IBKR and OpenBB adapters are the next ones (interface ready); they will need credentials,
+- Only the Cboe delayed adapter (it serves stocks only; no futures provider exists, see the futures section). IBKR and OpenBB adapters are the next ones (interface ready); they will need credentials,
   which must live outside the repo (a `secrets/` file read per use, as NewsFeeder does for Finnhub).
 - No retention or archive policy for `quotes` (one row per collection per symbol; small at hourly intervals). Retention would be
   a user setting, not a constant.
@@ -147,3 +215,14 @@ Finding: `cdn.cboe.com` now redirects (307) to `cdn-api.cboe.com` (see Providers
   of different quality mixed in one store this will need a `source` column (a later, additive schema change).
 - The first run of a very large watchlist is sequential and unpaced (`HttpFetcher(min_interval=...)` exists but no setting
   drives it yet); fine for a few dozen symbols.
+
+### Futures: review notes (2026-11-08)
+- Collected contracts are the next `contracts` ones plus every contract up to today's front one (when roll days are set), so `front` always reads a collected contract.
+- Futures bar `quality` is the worst quality among the providers that logged the bars returned (point-in-time log), not the newest bar's.
+- Daily bars are marked done for the local date once at least one contract succeeded; a contract that fails is reported in health, not retried all day.
+- `futures schedule set --interval` has a minimum of 60 seconds. Daily bars are fetched only on the `--days` (the weekdays a window starts), not on every calendar day.
+- Futures `quality` is capped at `delayed`: a provider that declares `realtime` is reported as `delayed` for futures (never real time, never execution grade); unknown or `n/a` counts as `unofficial`.
+
+### Hardening ported from NewsFeeder (2026-11-08)
+- `db migrate` opens a SQLite source read-only (`MarketStore(path, readonly=True)`: the file must exist, nothing is created, switched to WAL or written).
+- Postgres: waiting for a pooled connection times out after 30 s with a clean `ConfigError` (not a traceback); the daemon checks before each tick that its writer-lock session is alive and, if it was lost, prints `error: lost the writer lock ...`, stops and exits 1; the CLI turns `psycopg_pool` errors into `error: PostgreSQL: ...`.

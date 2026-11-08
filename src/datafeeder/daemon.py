@@ -9,13 +9,13 @@ import os
 import signal
 import threading
 
-from datafeeder import lists, settings
+from datafeeder import futures as futures_mod, lists, settings
 from datafeeder.api import FeederContext, make_server
 from datafeeder.clock import SystemClock
 from datafeeder.crawler import Scheduler
-from datafeeder.errors import DataFeederError
+from datafeeder.errors import ConfigError, DataFeederError
 from datafeeder.fetch import HttpFetcher, resolve_contact
-from datafeeder.store import MarketStore
+from datafeeder import dbconfig
 
 TICK_POLL_S = 1.0
 
@@ -37,6 +37,9 @@ class StoreSettings:
 
     def levels(self) -> list[dict]:
         return lists.runnable_levels(self.store)
+
+    def futures(self, now) -> dict | None:
+        return futures_mod.plan(self.store, now)
 
     def fetcher(self):
         """Rebuilt only when the domain list or the contact changed."""
@@ -60,9 +63,17 @@ class _SettingsFetcher:
         return self.cfg.fetcher().fetch(req)
 
 
-def _schedule_thread(cfg, store, clock, stop, poll_s, out):
-    scheduler = Scheduler(store, _SettingsFetcher(cfg), clock, cfg.providers, cfg.watchlist, cfg.levels)
+def _schedule_thread(cfg, store, clock, stop, poll_s, out, lost=None):
+    scheduler = Scheduler(store, _SettingsFetcher(cfg), clock, cfg.providers, cfg.watchlist, cfg.levels, cfg.futures)
     while not stop.is_set():
+        try:
+            store.check_writer_lock()        # Postgres: the single-writer lock must still be held, else stop
+        except ConfigError as e:
+            out(f"error: {e}")
+            if lost is not None:
+                lost.set()
+            stop.set()
+            return
         try:
             scheduler.tick()
         except Exception as e:          # a bad tick must not end the daemon
@@ -80,13 +91,14 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
     clock = clock or SystemClock()
     stop = stop or threading.Event()
     try:
-        store = MarketStore(instance.market_db, clock)
+        store = dbconfig.open_store(instance, clock, writer=True)     # Postgres: refuses when another collector holds the lock
     except (DataFeederError, OSError) as e:
-        out(f"error: datafeeder could not open market.db: {e}")
+        out(f"error: datafeeder could not open its database: {e}")
         return 1
     try:
-        AuthStore(instance.auth_db, clock).close()            # creates the token file (mode 600) when absent
-        ctx = FeederContext(store=store, auth_db=instance.auth_db, clock=clock)
+        auth_db = dbconfig.auth_target(instance, store)
+        AuthStore(auth_db, clock).close()                     # SQLite: creates the token file (mode 600) when absent
+        ctx = FeederContext(store=store, auth_db=auth_db, clock=clock)
         server = make_server(ctx, "127.0.0.1", instance.port if port is None else port)
     except (DataFeederError, OSError) as e:
         store.close()
@@ -96,7 +108,8 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         signal.signal(signal.SIGINT, lambda *_: stop.set())
     cfg = StoreSettings(store, fetcher)
-    collector = threading.Thread(target=_schedule_thread, args=(cfg, store, clock, stop, poll_s, out), name="scheduler", daemon=True)
+    lost = threading.Event()
+    collector = threading.Thread(target=_schedule_thread, args=(cfg, store, clock, stop, poll_s, out, lost), name="scheduler", daemon=True)
     serving = threading.Thread(target=server.serve_forever, name="datafeeder-api", daemon=True)
     bound = server.server_address[1]
     collector.start()
@@ -111,7 +124,7 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
     serving.join(timeout=5)
     store.close()
     out("datafeeder stopped")
-    return 0
+    return 1 if lost.is_set() else 0
 
 
 def pid_alive(pid: int) -> bool:

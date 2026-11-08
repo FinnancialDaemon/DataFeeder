@@ -13,6 +13,14 @@ Pass-through (default: the program's own default, DATAFEEDER_HOME or ~/.datafeed
 
   --non-interactive            ask nothing; do only the steps given by the flags below
 Steps (each repeatable flag may be given several times):
+  --backend sqlite|postgres    choose the storage backend (SQLite is the default if you never choose; PostgreSQL
+                               needs ./install.sh --with-postgres). Done first, because the settings below are
+                               stored in the active backend
+  --pg-dsn-file PATH           postgres: file holding the connection string (one line; copied to <home>/secrets, mode
+                               600; never printed). Without it the saved one is used, or the wizard asks (hidden input)
+  --pg-create-database         postgres: create the database named in the connection string if it is missing
+  --pg-timescaledb             postgres: CREATE EXTENSION timescaledb if the server has it (optional)
+  --db-migrate                 postgres: copy the existing SQLite data into PostgreSQL (verified; SQLite is kept)
   --allow-domain HOST          let the fetcher reach HOST (the real Cboe host is cdn-api.cboe.com)
   --enable-provider NAME:SECONDS[:BACKFILL_DAYS]
                                enable a provider (see: datafeeder providers list); the interval is yours
@@ -33,6 +41,7 @@ die() { echo "error: $*" >&2; exit 2; }
 
 HOME_ARG=""; INSTANCE_ARG=""; PORT_ARG=""; NONINT=0
 DOMAINS=(); PROVIDERS=(); SYMS=(); CONTACT=""; TOKEN_FILE=""; TOKEN_DEFAULT=0; TOKEN_NAME="trading"
+BACKEND=""; PG_DSN_FILE=""; PG_DSN=""; PG_CREATE=0; PG_TS=0; PG_MIGRATE=0
 START=0; REG=0; REG_RUN=0; COLLECT=0; TOKEN_REQ=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -40,6 +49,11 @@ while [ $# -gt 0 ]; do
     --instance) [ $# -ge 2 ] || die "--instance needs a name"; INSTANCE_ARG="$2"; shift ;;
     --port) [ $# -ge 2 ] || die "--port needs a number"; PORT_ARG="$2"; shift ;;
     --non-interactive) NONINT=1 ;;
+    --backend) [ $# -ge 2 ] || die "--backend needs sqlite or postgres"; BACKEND="$2"; shift ;;
+    --pg-dsn-file) [ $# -ge 2 ] || die "--pg-dsn-file needs a path"; PG_DSN_FILE="$2"; shift ;;
+    --pg-create-database) PG_CREATE=1 ;;
+    --pg-timescaledb) PG_TS=1 ;;
+    --db-migrate) PG_MIGRATE=1 ;;
     --allow-domain) [ $# -ge 2 ] || die "--allow-domain needs a host"; DOMAINS+=("$2"); shift ;;
     --enable-provider) [ $# -ge 2 ] || die "--enable-provider needs NAME:SECONDS[:BACKFILL_DAYS]"; PROVIDERS+=("$2"); shift ;;
     --watch) [ $# -ge 2 ] || die "--watch needs a symbol"; SYMS+=("$2"); shift ;;
@@ -77,7 +91,10 @@ if [ -n "$HOME_ARG" ]; then H="$HOME_ARG"; else H="${DATAFEEDER_HOME:-$HOME/.dat
 case "$H" in "~"*) H="$HOME${H#\~}" ;; esac
 case "$H" in /*) ;; *) H="$PWD/$H" ;; esac
 DEFAULT_TOKEN="$H/secrets/datafeeder.token"
+INST="${INSTANCE_ARG:-${DATAFEEDER_INSTANCE:-default}}"
+SAVED_DSN="$H/secrets/postgres-$INST.dsn"
 
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 ask() {  # ask "prompt" -> REPLY (empty at EOF)
   local p="$1"
   printf '%s ' "$p" >&2
@@ -85,11 +102,30 @@ ask() {  # ask "prompt" -> REPLY (empty at EOF)
   read -r REPLY || true
   printf '\n' >&2 2>/dev/null || true
 }
+ask_secret() {  # like ask, but the typed text is not echoed (a connection string holds a password)
+  printf '%s ' "$1" >&2
+  REPLY=""
+  if [ -t 0 ]; then read -rs REPLY || true; else read -r REPLY || true; fi
+  printf '\n' >&2 2>/dev/null || true
+}
 yes() { case "$1" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac; }
 
 if [ "$NONINT" -eq 0 ]; then
   echo "DataFeeder setup. Every question may be left empty: an empty answer skips that step."
   echo "Nothing is chosen for you; shipped examples are shown only as examples."
+  echo
+  ask "Storage backend: 'sqlite' (the default when you choose nothing) or 'postgres' (multi-user/scale; needs ./install.sh --with-postgres) (empty = skip):"
+  BACKEND="$(lower "$REPLY")"
+  if [ "$BACKEND" = "postgres" ] || [ "$BACKEND" = "postgresql" ]; then
+    BACKEND=postgres
+    ask_secret "PostgreSQL connection string, postgresql://USER:PASSWORD@HOST:5432/DBNAME (input hidden; empty = use the saved one, or skip):"
+    PG_DSN="$REPLY"
+    if [ -n "$PG_DSN" ] || [ -e "$SAVED_DSN" ]; then
+      ask "Create the database if it is missing? Needs a role that may (y/N):"; yes "$REPLY" && PG_CREATE=1
+      ask "Enable the TimescaleDB extension if the server has it? Optional (y/N):"; yes "$REPLY" && PG_TS=1
+      ask "Copy the data now in SQLite into PostgreSQL? Verified, SQLite is kept (y/N):"; yes "$REPLY" && PG_MIGRATE=1
+    fi
+  fi
   echo
   echo "--- shipped examples (example, not a recommendation) ---"
   df providers list || true
@@ -122,7 +158,6 @@ DAYS_RE='^[0-9]+$'
 MAIL_RE='^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$'
 bad=0
 fail() { echo "error: $*" >&2; bad=1; }
-lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
 
 NDOM=(); for d in ${DOMAINS[@]+"${DOMAINS[@]}"}; do
@@ -145,11 +180,49 @@ NSYM=(); for s in ${SYMS[@]+"${SYMS[@]}"}; do
 if [ -n "$CONTACT" ] && ! [[ "$CONTACT" =~ $MAIL_RE ]]; then fail "contact '$CONTACT' is not an e-mail address"; fi
 [[ "$TOKEN_NAME" =~ $NAME_RE ]] || fail "token name '$TOKEN_NAME' is not valid (lowercase letters, digits, - and _)"
 if [ -n "$PORT_ARG" ] && ! [[ "$PORT_ARG" =~ ^[0-9]+$ ]]; then fail "--port must be a number"; fi
+case "$BACKEND" in
+  ""|sqlite|postgres) ;;
+  postgresql) BACKEND=postgres ;;
+  *) fail "backend '$BACKEND' is not valid (sqlite or postgres)" ;;
+esac
+if [ "$BACKEND" != "postgres" ] && { [ -n "$PG_DSN_FILE" ] || [ "$PG_CREATE" -eq 1 ] || [ "$PG_TS" -eq 1 ] || [ "$PG_MIGRATE" -eq 1 ]; }; then
+  fail "the --pg-* and --db-migrate options need --backend postgres"
+fi
+if [ "$BACKEND" = "postgres" ]; then
+  if [ -n "$PG_DSN_FILE" ]; then
+    case "$PG_DSN_FILE" in "~"*) PG_DSN_FILE="$HOME${PG_DSN_FILE#\~}" ;; esac
+    if [ -f "$PG_DSN_FILE" ]; then PG_DSN="$(head -n1 "$PG_DSN_FILE" | tr -d '\r')"; else fail "--pg-dsn-file: $PG_DSN_FILE is not a file"; fi
+  fi
+  if [ -z "$PG_DSN" ] && [ ! -e "$SAVED_DSN" ] && [ "$bad" -eq 0 ]; then
+    if [ "$NONINT" -eq 0 ]; then echo "no connection string given: the storage backend is left as it is."; BACKEND=""
+    else fail "--backend postgres needs --pg-dsn-file (or a saved $SAVED_DSN)"; fi
+  fi
+  if [ -n "$PG_DSN" ] && ! [[ "$PG_DSN" =~ ^postgres(ql)?:// || "$PG_DSN" =~ [a-z]+= ]]; then
+    fail "the PostgreSQL connection string must be a postgresql:// URL or host=... dbname=... pairs (it is not shown here)"; fi
+fi
 [ "$bad" -eq 0 ] || { echo "nothing was changed." >&2; exit 2; }
 
 # ---- apply ---------------------------------------------------------------------------------------------------
 changed=0
 step() { echo "== $*"; changed=1; }
+if [ "$BACKEND" = "sqlite" ]; then
+  step "storage backend: sqlite"; df db use sqlite
+elif [ "$BACKEND" = "postgres" ]; then
+  step "storage backend: postgres"
+  dsn_in() {  # the connection string goes to the CLI on stdin only: never on a command line, never printed
+    if [ -n "$PG_DSN" ]; then printf '%s\n' "$PG_DSN"; else head -n1 "$SAVED_DSN"; fi
+  }
+  PREP=(); [ "$PG_CREATE" -eq 1 ] && PREP+=(--create-database); [ "$PG_TS" -eq 1 ] && PREP+=(--timescaledb)
+  if [ ${#PREP[@]} -gt 0 ]; then
+    dsn_in | df db prepare --dsn-stdin "${PREP[@]}" || { echo "error: PostgreSQL preparation failed (see above); nothing else was changed" >&2; exit 1; }
+  fi
+  dsn_in | df db test --dsn-stdin || { echo "error: cannot use that PostgreSQL connection; nothing else was changed" >&2; exit 1; }
+  if [ -n "$PG_DSN" ]; then dsn_in | df db use postgres --dsn-stdin; else df db use postgres; fi
+  if [ "$PG_MIGRATE" -eq 1 ]; then
+    if [ -e "$H/instances/$INST/market.db" ]; then df db migrate --from sqlite --to postgres || { echo "error: migration failed or the target is not empty (nothing was lost; SQLite is untouched)" >&2; exit 1; }
+    else echo "no SQLite data to copy ($H/instances/$INST/market.db does not exist)"; fi
+  fi
+fi
 for d in ${NDOM[@]+"${NDOM[@]}"}; do step "allow domain $d"; df domains allow "$d"; done
 for p in ${NPROV[@]+"${NPROV[@]}"}; do
   IFS=: read -r pn ps pd <<<"$p"
@@ -209,6 +282,7 @@ fi
 [ "$changed" -eq 1 ] || echo "No step was selected: nothing was changed."
 echo
 echo "== summary"
+df db status || true
 df status || true
 echo
 echo "Next commands:"

@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # DataFeeder installer: builds .venv from the pinned lock files and installs the package into it.
 # Idempotent (safe to re-run). Never uses the system pip, never uses sudo, never touches the data home.
-#   ./install.sh [--no-mcp] [--with-tests] [--python PATH] [--dry-run] [-h]
+#   ./install.sh [--no-mcp] [--with-postgres] [--with-tests] [--python PATH] [--dry-run] [-h]
 set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: ./install.sh [--no-mcp] [--with-tests] [--python PATH] [--dry-run] [-h]
+Usage: ./install.sh [--no-mcp] [--with-postgres] [--with-tests] [--python PATH] [--dry-run] [-h]
 
   --no-mcp       skip requirements-mcp.lock and the [mcp] extra (the agent tools)
+  --with-postgres  also install requirements-postgres.lock and the [postgres] extra (psycopg 3), needed only to
+                 use PostgreSQL instead of SQLite; installs no server
   --with-tests   also install the [test] extra (pytest, respx)
   --python PATH  use this Python 3.12 interpreter instead of searching for python3.12
   --dry-run      print the steps without changing anything
@@ -18,10 +20,11 @@ Next step after installing: ./setup.sh
 USAGE
 }
 
-MCP=1; TESTS=0; DRY=0; PY=""
+MCP=1; PG=0; TESTS=0; DRY=0; PY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-mcp) MCP=0 ;;
+    --with-postgres) PG=1 ;;
     --with-tests) TESTS=1 ;;
     --dry-run) DRY=1 ;;
     --python)
@@ -76,8 +79,15 @@ if [ "$MCP" -eq 1 ]; then
 else
   left+=("MCP packages (--no-mcp)")
 fi
+if [ "$PG" -eq 1 ]; then
+  [ -f requirements-postgres.lock ] || { echo "error: requirements-postgres.lock not found in $ROOT" >&2; exit 1; }
+  run "${VPIP[@]}" install --disable-pip-version-check -q -r requirements-postgres.lock; did+=("installed requirements-postgres.lock")
+else
+  left+=("PostgreSQL driver (use --with-postgres; SQLite needs nothing)")
+fi
 extras=""
 [ "$MCP" -eq 1 ] && extras="mcp"
+if [ "$PG" -eq 1 ]; then extras="${extras:+$extras,}postgres"; fi
 if [ "$TESTS" -eq 1 ]; then extras="${extras:+$extras,}test"; else left+=("test extra (use --with-tests)"); fi
 target="."; [ -n "$extras" ] && target=".[${extras}]"
 run "${VPIP[@]}" install --disable-pip-version-check -q -e "$target"; did+=("installed the datafeeder package (editable, $target)")

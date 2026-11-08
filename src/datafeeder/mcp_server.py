@@ -39,6 +39,7 @@ TOOLS = (
     Tool("list_lists", "/v1/lists"),
     Tool("get_list", "/v1/lists/{name}"),
     Tool("list_levels", "/v1/levels"),
+    Tool("list_futures", "/v1/futures"),
     Tool("get_datafeeder_health", "/v1/health"),
 )
 BY_NAME = {t.name: t for t in TOOLS}
@@ -138,6 +139,8 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
         "Read-only access to stored market prices: daily OHLCV bars and the last quote snapshot per symbol. Every reply "
         "carries `quality` (\"delayed\" for delayed data such as Cboe, about 15 minutes late: research grade, not for "
         "execution) and `as_of`. An empty bar list means nothing is stored for that symbol, not that it has no market. "
+        "Futures (ES, NQ, ...) use symbols like ES:FUT:2026-12 (a contract) or ES:FUT:front (resolved on read to the current "
+        "front contract; see list_futures); their `quality` is `unofficial` or `delayed`, never real time. "
         "There are no indicators, scores or news here and no tool changes anything."))
 
     def go(tool_name, *, query=None, **parts):
@@ -148,7 +151,8 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
     @server.tool()
     def get_bars(symbol: str, timeframe: Literal["1d"] = "1d", start: str | None = None, end: str | None = None,
                  limit: int | None = None, asof: str | None = None) -> str:
-        """Stored bars of one symbol (e.g. NVDA), oldest first: ts (ISO date for 1d), open, high, low, close, volume.
+        """Stored bars of one symbol (e.g. NVDA, or a futures contract ES:FUT:2026-12, or ES:FUT:front for the current front
+        contract: the reply names it in `resolved_symbol`; front is an error when the person has not set roll days), oldest first: ts (ISO date for 1d), open, high, low, close, volume.
         `start` and `end` are inclusive dates YYYY-MM-DD. With `limit` (1-5000) you get the LAST `limit` bars of the
         range. With `asof` (UTC time YYYY-MM-DDTHH:MM:SSZ) you get the point-in-time view: the latest version of each bar
         this feeder had stored by then, with its `ingest_time` and `source`; bars first stored later are absent. Only
@@ -172,7 +176,8 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
 
     @server.tool()
     def get_quote(symbol: str) -> str:
-        """The last stored quote snapshot of one symbol: ts, source, price, bid, ask, volume, prev_close. Delayed data
+        """The last stored quote snapshot of one symbol (stock, ES:FUT:2026-12 or ES:FUT:front; overnight futures quotes are
+        stored in `quotes` with `unofficial` or `delayed` quality): ts, source, price, bid, ask, volume, prev_close. Delayed data
         is labelled in `quality`. A symbol with no quote is an error (not found). Returns JSON text."""
         return go("get_quote", symbol=symbol)
 
@@ -210,6 +215,16 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
         it runs now; if not, `not_collecting_because` says why (no level interval, provider not enabled, no symbols). `warnings` lists collecting levels that fetch the same data twice. A symbol in
         lists of different levels is collected at each level (different kind or rate). Returns JSON text."""
         return go("list_levels")
+
+    @server.tool()
+    def list_futures() -> str:
+        """The futures set-up the person chose at the CLI: per root (ES, NQ, ...) its contract spec (months, multiplier, expiry
+        rule, time zone, session text), the contracts being collected with their expiry dates and, when roll days are set, today's
+        front contract; `roll_days` (null = not set, so `ROOT:FUT:front` is refused), the overnight `schedule`, `collecting` and why not.
+        Futures symbols: `ES:FUT:2026-12` is a stored raw contract; `ES:FUT:front` is resolved on read to the current front contract
+        (the reply says which one) and is NOT a continuous series. Futures data is `unofficial` or `delayed`, never real time and not
+        for execution. Returns JSON text."""
+        return go("list_futures")
 
     @server.tool()
     def get_datafeeder_health() -> str:
