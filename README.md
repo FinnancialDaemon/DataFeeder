@@ -47,7 +47,7 @@ Options (also as env vars): `--home` / `DATAFEEDER_HOME` (default `~/.datafeeder
 
 Equity-index futures (ES, NQ first; YM, RTY and any root you add) are a second instrument type: symbols `ES:FUT:2026-12` (a raw contract, the only thing stored) and
 `ES:FUT:front` (resolved on read by a roll rule you set). Raw overnight quotes on a schedule you set and daily bars; data quality is `unofficial` or `delayed`, never
-real time. Nothing is enabled or defaulted and no live futures provider ships (see `docs/datafeeder.md`). Manage it with `datafeeder futures ...`.
+real time. Nothing is enabled or defaulted. The one futures adapter, `yahoo`, is an unofficial example that serves the front contract only and whose terms forbid automated access (personal research, your own risk; see `docs/datafeeder.md`). Manage it with `datafeeder futures ...`.
 
 ## Docs
 - `docs/install.md`: `install.sh` and `setup.sh` (flags, what they do and never do, uninstall, MCP registration).

@@ -9,12 +9,12 @@ Read first: `README.md`, `docs/datafeeder.md` (design, decisions, status), `docs
 Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same structure and rules. The trading system
 (`~/agentic_trading`) runs this program as a process (`bin/trading data ...`) and reads bars over REST with a token in
 `<home>/secrets/datafeeder.token`; it never imports it. Futures are covered (equity-index: `ROOT:FUT:YYYY-MM` raw contracts and the read-time alias
-`ROOT:FUT:front`; stock symbols unchanged; no live futures provider is enabled). Not covered yet: bonds/yields, FX, crypto, BMV stocks
+`ROOT:FUT:front`; stock symbols unchanged; the only futures adapter, `yahoo`, is unofficial, front contract only, and nothing is enabled by default). Not covered yet: bonds/yields, FX, crypto, BMV stocks
 (an instrument type plus providers is the planned next step; ask before changing the symbol format).
 
 ## Layout
 - `src/datafeeder/`: `api.py` (REST), `auth.py` (`df_...` tokens, `datafeeder-auth.db`), `crawler.py` (scheduler),
-  `collector.py` (bars backfill then incremental, quote), `futures.py` (futures symbols, specs, `front` alias, overnight schedule; settings only, no tables), `lists.py` (ticker lists and levels: the user's collection plan, CLI-managed, REST/MCP read-only), `providers.py` (adapters behind a small interface; `cboe` only),
+  `collector.py` (bars backfill then incremental, quote), `futures.py` (futures symbols, specs, `front` alias, overnight schedule; settings only, no tables), `lists.py` (ticker lists and levels: the user's collection plan, CLI-managed, REST/MCP read-only), `providers.py` (adapters behind a small interface; `cboe` for stocks, `yahoo` for the futures front contract only),
   `fetch.py` (HTTP fetcher with domain allow-list, symbol check, contact), `store.py` (`market.db`, SQLite store), `settings.py`, `cli.py`,
   storage backend (optional Postgres): `dbconfig.py` (which backend, DSN secrecy, `open_store`), `pgdb.py` + `pgstore.py` (Postgres store; imported only when active), `migrate.py`, `dbcmd.py` (`datafeeder db ...`),
   `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
@@ -38,7 +38,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
   are the same kind of setting (`datafeeder futures ...`) with no default; `front` is an error until roll days are set. Nothing is enabled by
   default and there is no default interval (a provider's `--interval` is optional: it only schedules the legacy watchlist; levels have their own); shipped examples are labelled "example, not a recommendation".
 - **Mechanism vs politics:** this repo provides mechanism; the user decides which providers, intervals, domains and symbols.
-- **Data quality is stated:** every response carries `quality` (`delayed` for Cboe data, `unofficial` for free sources without an exchange licence, else `n/a`). Delayed and
+- **Data quality is stated:** every response carries `quality` (`delayed` for Cboe data, `unofficial` for free sources without an exchange licence such as `yahoo`, else `n/a`). Delayed and
   unofficial data are research grade, not for execution. Never present them as real time. Futures data is raw (no computed change or gap fields), its quality is capped at `delayed` (a `realtime` provider is reported `delayed`), and the futures schedule interval is at least 60 s.
 - **Collector stays deterministic:** no LLM in the storing path. One failing symbol or provider never stops the others.
 - **MCP:** every tool is one GET route; a test requires a tool or a written reason per REST route. Never add a tool that

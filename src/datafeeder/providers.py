@@ -12,7 +12,10 @@ Bars are `{"ts", "open", "high", "low", "close", "volume"}` with `ts` the ISO da
 `{"ts", "source", "price", "bid", "ask", "volume", "prev_close"}`.
 """
 import json
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Protocol
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from datafeeder.errors import FeedError
 from datafeeder.fetch import Request, check_symbol
@@ -100,12 +103,117 @@ class CboeProvider:
         return parse_cboe_quote(_json(text, "quote"))
 
 
-ADAPTERS = {"cboe": CboeProvider}
+# ---- Yahoo Finance chart endpoint: index futures, FRONT contract only (free, unofficial, undocumented) ----------------
+# Checked live 2026-11-08/09: only US-listed CME/CBOT continuous `ROOT=F` tickers exist for index futures (no Korea, Europe,
+# Hong Kong, India...). The response names the front month only in `meta.shortName` ("Dec 26" or "Dec-2026"); there is no
+# expiry field, and the roll is silent. So the adapter serves a raw contract (`ES:FUT:2026-12`) ONLY while the response says
+# that contract is the one Yahoo calls front, and raises FeedError otherwise (a wrong label must never be stored).
+# Yahoo's terms forbid automated access without permission: personal research use, at the user's own risk, can break any time.
+YAHOO_HOST = "query1.finance.yahoo.com"
+YAHOO_CHART = f"https://{YAHOO_HOST}/v8/finance/chart"
+YAHOO_ROOTS = ("ES", "NQ", "YM", "RTY", "NIY", "NKD", "MES", "MNQ", "M2K", "MYM")   # verified to return daily bars and intraday
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+_NAME_MONTH_RE = re.compile(r"\b(" + "|".join(_MONTHS) + r")[a-z]*[ -]+(\d{4}|\d{2})\b", re.IGNORECASE)
+
+
+class YahooFrontProvider:
+    name = "yahoo"
+    quality = "unofficial"
+    timeframes = ("1d",)
+    futures = True
+
+    def __init__(self):
+        self._asked: tuple[int, int] | None = None      # the contract of the last request; the parsers check the answer against it
+
+    def _ticker(self, symbol: str) -> str:
+        from datafeeder import futures      # lazy: futures imports this module
+        p = futures.parse(symbol)
+        if p is None or p["alias"]:
+            raise FeedError(f"yahoo serves futures contracts only (ROOT:FUT:YYYY-MM), not {symbol!r}")
+        if p["root"] not in YAHOO_ROOTS:
+            raise FeedError(f"yahoo has no front-month ticker for {p['root']} (known: {', '.join(YAHOO_ROOTS)})")
+        self._asked = (p["year"], p["month"])
+        return f"{p['root']}=F"
+
+    def bars_request(self, symbol: str, timeframe: str = "1d") -> Request:
+        if timeframe not in self.timeframes:
+            raise FeedError(f"yahoo gives no {timeframe} bars here")
+        # A short window on purpose: the history is Yahoo's continuous series stitched across contracts, so a long one
+        # would store older contracts' prices under this contract's label.
+        return Request(f"{YAHOO_CHART}/{self._ticker(symbol)}", {"range": "5d", "interval": "1d"})
+
+    def quote_request(self, symbol: str) -> Request:
+        return Request(f"{YAHOO_CHART}/{self._ticker(symbol)}", {"range": "1d", "interval": "1d"})
+
+    def _result(self, text: str) -> dict:
+        chart = _json(text, "yahoo data").get("chart") or {}
+        results = chart.get("result")
+        if not results or not isinstance(results[0], dict) or not isinstance(results[0].get("meta"), dict):
+            raise FeedError("yahoo gave no data" + (f": {chart['error'].get('description')}" if isinstance(chart.get("error"), dict) else ""))
+        res = results[0]
+        self._check_contract(res["meta"])
+        return res
+
+    def _check_contract(self, meta: dict) -> None:
+        if self._asked is None:
+            raise FeedError("yahoo response parsed before a request")
+        m = _NAME_MONTH_RE.search(str(meta.get("shortName") or meta.get("longName") or ""))
+        if not m:
+            raise FeedError("yahoo does not say which contract month is front; refusing to label the data")
+        year = int(m.group(2))
+        served = (year + 2000 if year < 100 else year, _MONTHS[m.group(1).lower()[:3]])
+        if served != self._asked:
+            raise FeedError(f"front contract mismatch: asked for {self._asked[0]:04d}-{self._asked[1]:02d}, "
+                            f"yahoo serves {served[0]:04d}-{served[1]:02d} (yahoo gives the front contract only)")
+
+    def parse_bars(self, text: str, since: str | None = None) -> list[dict]:
+        res = self._result(text)
+        tz = _tz(res["meta"])
+        try:
+            stamps, q = res["timestamp"], res["indicators"]["quote"][0]
+            rows = zip(stamps, q["open"], q["high"], q["low"], q["close"], q["volume"])
+        except (KeyError, TypeError, IndexError):
+            raise FeedError("unreadable yahoo price data") from None
+        bars = {}
+        for t, o, h, l, c, v in rows:
+            if not all(_is_num(x) for x in (t, o, h, l, c)):
+                continue       # a null bar is skipped, not trusted
+            ts = datetime.fromtimestamp(t, tz).date().isoformat()
+            if since and ts < since:
+                continue
+            bars[ts] = {"ts": ts, "open": float(o), "high": float(h), "low": float(l), "close": float(c),
+                        "volume": float(v) if _is_num(v) else 0.0}
+        return [bars[k] for k in sorted(bars)]
+
+    def parse_quote(self, text: str) -> dict:
+        meta = self._result(text)["meta"]
+        price, when = meta.get("regularMarketPrice"), meta.get("regularMarketTime")
+        if not _is_num(price) or price <= 0 or not _is_num(when):
+            raise FeedError("quote has no usable price")
+        return {"ts": datetime.fromtimestamp(when, timezone.utc).isoformat(timespec="seconds"), "source": self.name,
+                "price": float(price), "bid": None, "ask": None, "volume": _num(meta.get("regularMarketVolume")),
+                "prev_close": _num(meta.get("chartPreviousClose"))}
+
+
+def _is_num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _tz(meta: dict):
+    try:
+        return ZoneInfo(meta["exchangeTimezoneName"])
+    except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
+        offset = meta.get("gmtoffset")
+        return timezone(timedelta(seconds=offset)) if _is_num(offset) else timezone.utc
+
+
+ADAPTERS = {"cboe": CboeProvider, "yahoo": YahooFrontProvider}
 # Shipped examples (example, not a recommendation). Nothing is enabled until the user adopts one with an interval.
 EXAMPLE_PROVIDERS = (
     {"name": "cboe", "adapter": "cboe", "hosts": [CBOE_HOST], "quality": "delayed"},
+    {"name": "yahoo", "adapter": "yahoo", "hosts": [YAHOO_HOST], "quality": "unofficial"},
 )
-EXAMPLE_ALLOWED_DOMAINS = (CBOE_HOST,)
+EXAMPLE_ALLOWED_DOMAINS = (CBOE_HOST, YAHOO_HOST)
 
 
 def make_provider(adapter: str) -> Provider:

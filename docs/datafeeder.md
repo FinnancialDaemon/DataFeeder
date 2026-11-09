@@ -1,7 +1,7 @@
 # datafeeder: price collection, store and read-only API (design note)
 
 Contract for other components (routes, fields, auth, errors): **`docs/datafeeder_api.md`**. MCP: `docs/mcp.md`.
-Status (2026-11-08): built, 400+ offline tests (shared suites run on SQLite and PostgreSQL), futures added (no live futures provider),  checked once against the real Cboe endpoint (section "Real-endpoint check").
+Status (2026-11-08): built, 400+ offline tests (shared suites run on SQLite and PostgreSQL), futures added (one unofficial front-only adapter, `yahoo`, off by default),  checked once against the real Cboe endpoint (section "Real-endpoint check").
 
 ## Scope (decision 2026-11-04)
 datafeeder **only gets market prices**: it fetches daily bars and quote snapshots from the providers the user enables,
@@ -108,10 +108,19 @@ the scheduler, the API, the tokens and the MCP server are new (modelled on NewsF
 ## Providers (`providers.py`)
 A provider is a small class: `name`, `quality`, `timeframes`, `bars_request`, `parse_bars`, `quote_request`, `parse_quote`.
 It does **no I/O**: it builds `Request`s and parses text. Adding IBKR or OpenBB later means writing such a class and
-putting it in `ADAPTERS`; nothing else changes. Only `cboe` ships.
+putting it in `ADAPTERS`; nothing else changes. `cboe` (stocks) and `yahoo` (futures front contract) ship.
 - **cboe:** `https://cdn-api.cboe.com/api/global/delayed_quotes/{charts/historical,quotes}/SYMBOL.json`. Free, about 15
   minutes delayed, research grade, `quality: "delayed"`. The historical file reaches back to 2004 for large caps, hence the
   `backfill_days` window. Malformed rows are skipped, not trusted. A quote without a positive price is an error.
+- **yahoo** (`YahooFrontProvider`, futures only, quality `unofficial`): Yahoo's undocumented chart endpoint on `query1.finance.yahoo.com`; no new dependency (no yfinance library).
+  Serves the **front contract only**. Added by the user's explicit decision 2026-11-09, with this caveat: Yahoo's terms (legal.yahoo.com) forbid automated access or collection without permission, so it is for personal
+  research at the user's own risk and can break without notice. Nothing is enabled by default; it is a shipped example, "example, not a recommendation". Allow `query1.finance.yahoo.com` to use it.
+  Roots verified live 2026-11-08: ES NQ YM RTY NIY NKD MES MNQ M2K MYM (US CME/CBOT, plus Nikkei 225 via CME NIY/NKD). EMD and IPC return only 1 daily bar (not supported). No Korea/KOSPI, Europe, Hong Kong,
+  India, Australia, Taiwan, Canada or Brazil index futures exist on Yahoo (about 60 tickers probed, all 404); spot indexes such as ^KS11 and ^N225 exist but are not futures and are not served.
+  Yahoo names the front month only in `meta.shortName` ("Dec 26" / "Dec-2026"); its roll is silent. The adapter raises FeedError "front contract mismatch" unless the requested contract equals Yahoo's front, and also when the name has no month.
+  So use `contracts = 1`, and set roll days to match Yahoo's roll, or the front contract fails loudly each cycle (it never mislabels). Bars use `range=5d` only, because Yahoo's history is a continuous series stitched across contracts:
+  bars within about 5 sessions after a Yahoo roll may carry the previous contract's prices (known limitation). Bar dates are the exchange-local (New York) date Yahoo stamps; the last bar is the live session.
+  Quotes: price, volume, prev_close; bid and ask null; `ts` is UTC.
 - **Host:** the trading system used `cdn.cboe.com` and followed redirects. On 2026-11-04 that host answers 307 and points to
   `cdn-api.cboe.com`, so the adapter uses the new host directly and the user allows `cdn-api.cboe.com`. Redirects are
   deliberately not followed (they would bypass the allow-list); a 3xx error names the redirect target host.
@@ -168,8 +177,8 @@ Purpose: the overnight moves of ES and NQ (YM, RTY addable) hint at the next US 
 - **Storage.** Raw contracts in the existing `bars` and `quotes` tables (symbol is plain text): no schema change, so both backends and `db migrate` work as is. Instruments, roll days and the schedule
   are settings (`futures.instruments`, `futures.roll_days`, `futures.schedule`; every change a `settings_history` row), CLI only (`datafeeder futures ...`), read-only through `GET /v1/futures` and the
   `list_futures` tool.
-- **Specs are data.** Root, month cycle, multiplier, expiry rule (`third_friday`, the mechanism list `EXPIRY_RULES`), how many upcoming contracts to collect, time zone (decides "today" for expiry and roll) and a
-  session text. `futures examples` ships ES, NQ, YM, RTY on the quarterly Mar/Jun/Sep/Dec cycle, "example, not a recommendation"; check against the exchange. Any root can be added.
+- **Specs are data.** Root, month cycle, multiplier, expiry rule (`third_friday`, `second_friday`, the mechanism list `EXPIRY_RULES`), how many upcoming contracts to collect, time zone (decides "today" for expiry and roll) and a
+  session text. `futures examples` ships ES, NQ, YM, RTY, MES, MNQ, M2K, MYM (`third_friday`) and NIY, NKD (`second_friday`; multipliers 500 yen / 5 USD, from memory) on the quarterly Mar/Jun/Sep/Dec cycle, "example, not a recommendation"; check all against CME. Any root can be added.
 - **Roll rule.** The next contract is front once `today >= expiry - roll_days`. `roll_days` is a CLI setting with no default; unset gives 409 `front_unresolved` with a message telling the person what to run.
 - **Schedule (no default).** Quotes every `interval_s` inside an overnight window (`start` later than `end`, e.g. 18:00 to 09:30 in a stated zone, on the weekdays where a window starts); daily bars once per local date from `bars_at`
   (retried with backoff until one run works). The provider's own quote time is the key, so a repeated stale quote does not add rows. `collect once` ignores the window. Health rows: `futures:quotes`, `futures:bars`.
@@ -179,13 +188,13 @@ Purpose: the overnight moves of ES and NQ (YM, RTY addable) hint at the next US 
 - **Provider investigation (2026-11-08, gentle one-off checks with curl; nothing enabled).**
   - Yahoo chart endpoint (`query1.finance.yahoo.com/v8/finance/chart/ES=F`, `ESZ26.CME`, `NQZ26.CME`): HTTP 200 with daily OHLCV and `regularMarketPrice`/`regularMarketTime`. Undocumented, no official API; Yahoo's terms limit
     automated access and the yfinance project says personal use only ([Yahoo terms](https://legal.yahoo.com/xw/en/yahoo/terms/otos/index.html)); the daily close is not guaranteed to be the official settlement; overnight bars could not be tested
-    (market closed at the time; a `1d`/`5m` request returned no timestamps). Not adopted.
+    (market closed at the time; a `1d`/`5m` request returned no timestamps). Not adopted at the time; since added as the `yahoo` adapter (see Providers).
   - Stooq (`stooq.com/q/d/l/?s=es.f&i=d`): answers with a JavaScript proof-of-work page; unusable by a plain HTTP client.
   - CME Group's own delayed-quotes JSON: the first request was answered "IP blocked, scraping prohibited by the Data Terms of Use"; CME forbids automated access. Not usable. Do not retry it.
-  - Conclusion: no free source is acceptable. **No live futures provider is enabled or shipped, and no futures host is in the example allow-list.** Tests use a fake adapter. IBKR or a licensed feed is the intended
-    provider (the interface is ready). An unofficial Yahoo adapter would be about 40 lines and is added only on the user's explicit decision.
+  - Conclusion (2026-11-08): no free source is acceptable. Yahoo was rejected for its terms. **Update 2026-11-09: the unofficial `yahoo` front-only adapter was added by the user's explicit decision, with the terms caveat above.** Nothing is enabled by default and
+    no futures host is in the example allow-list. Tests use a fake adapter and canned Yahoo text. IBKR or a licensed feed remains the intended provider (the interface is ready).
 - **Not done.** Exchange holidays and half days are not modelled (the window runs on the weekdays given); no continuous or roll-adjusted series; a provider's daily bar may not be the official settlement; the time zone
-  lookup needs the system tz database (`zoneinfo`; no `tzdata` dependency was added); expiry is by rule, not a calendar of listed contracts; only the `third_friday` rule exists; no retention policy for overnight quotes.
+  lookup needs the system tz database (`zoneinfo`; no `tzdata` dependency was added); expiry is by rule, not a calendar of listed contracts; only the `third_friday` and `second_friday` rules exist (`second_friday` is an approximation: CME's last trading day is the business day before; holidays not modelled; check against CME); no retention policy for overnight quotes.
 
 ## REST API, tokens, MCP
 See `datafeeder_api.md` and `mcp.md`. Same machinery as NewsFeeder: stdlib HTTP server on loopback, `Bearer df_<id>_<secret>`
@@ -203,7 +212,7 @@ Finding: `cdn.cboe.com` now redirects (307) to `cdn-api.cboe.com` (see Providers
 - PostgreSQL: hypertable conversion is written to the TimescaleDB API but was only run against plain PostgreSQL; no role
   creation; no read replica routing; a database shared by several instances is separated by schema only.
 - No intraday timeframes, no adjusted prices, no corporate-action handling; `timeframe` is `1d` only.
-- Only the Cboe delayed adapter (it serves stocks only; no futures provider exists, see the futures section). IBKR and OpenBB adapters are the next ones (interface ready); they will need credentials,
+- Only the Cboe delayed adapter for stocks (futures: only the unofficial front-only `yahoo` adapter, see the futures section). Not verified for `yahoo`: sustained rate limits, behaviour across a real Yahoo roll, history adjustment at rolls, holidays. IBKR and OpenBB adapters are the next ones (interface ready); they will need credentials,
   which must live outside the repo (a `secrets/` file read per use, as NewsFeeder does for Finnhub).
 - No retention or archive policy for `quotes` (one row per collection per symbol; small at hourly intervals). Retention would be
   a user setting, not a constant.

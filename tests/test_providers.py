@@ -71,11 +71,11 @@ def test_adapter_builds_requests_with_validated_symbols_and_parses_text():
 
 
 def test_registry_and_examples_are_labelled_and_none_is_enabled():
-    assert set(providers.ADAPTERS) == {"cboe"}
+    assert set(providers.ADAPTERS) == {"cboe", "yahoo"}
     assert all("enabled" not in e and "interval_s" not in e for e in providers.EXAMPLE_PROVIDERS)   # no default interval
     assert "example, not a recommendation" == providers.EXAMPLE_LABEL
-    assert providers.EXAMPLE_ALLOWED_DOMAINS == ("cdn-api.cboe.com",)
-    assert providers.quality_of("cboe") == "delayed" and providers.quality_of("ibkr") == "n/a"
+    assert providers.EXAMPLE_ALLOWED_DOMAINS == ("cdn-api.cboe.com", "query1.finance.yahoo.com")
+    assert providers.quality_of("cboe") == "delayed" and providers.quality_of("yahoo") == "unofficial" and providers.quality_of("ibkr") == "n/a"
     with pytest.raises(FeedError, match="unknown provider adapter"):
         make_provider("nope")
 
@@ -179,3 +179,66 @@ def test_size_cap_and_network_errors_hide_the_query_string():
 def test_user_agent_carries_the_contact(monkeypatch):
     f = HttpFetcher(["x.test"], contact="me@mail.test")
     assert "me@mail.test" in f.client.headers["User-Agent"] and f.client.follow_redirects is False
+
+
+# ---- yahoo (front contract only); fixture shaped like the real chart JSON, trimmed -----------------------------------
+import json as _json
+from datetime import datetime as _dt, timezone as _tz_utc
+from datafeeder.providers import YahooFrontProvider
+
+
+def _chart(name="E-Mini S&P 500 Dec 26", **meta):
+    stamps = [1793682000, 1793768400, 1793854800, 1793941200, 1794190252]     # daily bars at 00:00 New York, last one live
+    return _json.dumps({"chart": {"error": None, "result": [{
+        "meta": {"symbol": "ES=F", "shortName": name, "instrumentType": "FUTURE", "exchangeTimezoneName": "America/New_York",
+                 "gmtoffset": -18000, "regularMarketPrice": 7430.75, "regularMarketTime": 1794190252,
+                 "regularMarketVolume": 78824, "chartPreviousClose": 7402.0, **meta},
+        "timestamp": stamps,
+        "indicators": {"quote": [{"open": [1, 2, None, 4, 5], "high": [2, 3, None, 5, 6], "low": [0, 1, None, 3, 4],
+                                  "close": [1.5, 2.5, None, 4.5, 5.5], "volume": [10, 20, None, 40, 50]}]}}]}})
+
+
+def test_yahoo_serves_only_the_contract_yahoo_calls_front():
+    p = YahooFrontProvider()
+    req = p.bars_request("ES:FUT:2026-12")
+    assert req.url == "https://query1.finance.yahoo.com/v8/finance/chart/ES=F" and req.params["range"] == "5d"
+    bars = p.parse_bars(_chart())
+    assert [b["close"] for b in bars] == [1.5, 2.5, 4.5, 5.5]               # the null bar is skipped
+    assert bars[0]["ts"] == "2026-11-03" and bars == sorted(bars, key=lambda b: b["ts"])   # New York date, not UTC
+    assert [b["ts"] for b in p.parse_bars(_chart(), since="2026-11-05")] == ["2026-11-06", "2026-11-08"]   # 11-05 is the null bar
+
+
+def test_yahoo_refuses_a_mismatched_or_unnamed_contract():
+    p = YahooFrontProvider()
+    p.bars_request("ES:FUT:2027-03")
+    with pytest.raises(FeedError, match="front contract mismatch: asked for 2027-03, yahoo serves 2026-12"):
+        p.parse_bars(_chart())
+    p.quote_request("ES:FUT:2026-12")
+    for name in ("Nikkei/USD Futures,Dec-2026", "E-Mini S&P 500 Dec 26"):          # both name formats occur
+        p.parse_quote(_chart(name))
+    with pytest.raises(FeedError, match="does not say which contract"):
+        p.parse_quote(_chart("E-Mini S&P 500"))
+    with pytest.raises(FeedError, match="before a request"):
+        YahooFrontProvider().parse_quote(_chart())
+
+
+def test_yahoo_quote_and_input_checks():
+    p = YahooFrontProvider()
+    p.quote_request("ES:FUT:2026-12")
+    q = p.parse_quote(_chart())
+    assert q["source"] == "yahoo" and q["price"] == 7430.75 and q["prev_close"] == 7402.0 and q["bid"] is None
+    assert q["ts"] == _dt.fromtimestamp(1794190252, _tz_utc.utc).isoformat(timespec="seconds")
+    with pytest.raises(FeedError, match="no usable price"):
+        p.parse_quote(_chart(regularMarketPrice=None))
+    for bad in ("AAPL", "ES:FUT:front", "XX:FUT:2026-12"):
+        with pytest.raises(FeedError):
+            p.quote_request(bad)
+    with pytest.raises(FeedError, match="no data"):
+        p.parse_bars(_json.dumps({"chart": {"result": None, "error": {"description": "No data found"}}}))
+    with pytest.raises(FeedError, match="unreadable"):
+        p.parse_bars("not json")
+
+
+def test_yahoo_is_a_futures_adapter_and_roots_are_listed():
+    assert YahooFrontProvider.futures is True
+    assert {"ES", "NQ", "YM", "RTY", "NIY", "NKD"} <= set(providers.YAHOO_ROOTS)

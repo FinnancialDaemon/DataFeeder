@@ -103,7 +103,12 @@ def _third_friday(year: int, month: int) -> date:
 
 
 # Mechanism: how an expiry date follows from the contract month. Add a rule here to support another product family.
-EXPIRY_RULES = {"third_friday": _third_friday}
+def _second_friday(year: int, month: int) -> date:
+    first = date(year, month, 1)
+    return first + timedelta(days=(4 - first.weekday()) % 7 + 7)
+
+
+EXPIRY_RULES = {"third_friday": _third_friday, "second_friday": _second_friday}
 
 # Shipped examples (example, not a recommendation): the four US equity-index futures on the quarterly Mar/Jun/Sep/Dec cycle.
 # They are an editable starting point: `futures adopt ROOT` copies one, and `futures set ROOT ...` changes it. The multipliers,
@@ -112,7 +117,15 @@ EXAMPLE_INSTRUMENTS = tuple(
     {"root": root, "months": [3, 6, 9, 12], "multiplier": mult, "expiry_rule": "third_friday", "contracts": 2,
      "tz": "America/New_York", "session": "Sun-Fri 18:00-17:00 America/New_York, daily break 17:00-18:00", "name": name}
     for root, mult, name in (("ES", 50.0, "E-mini S&P 500"), ("NQ", 20.0, "E-mini Nasdaq-100"),
-                             ("YM", 5.0, "E-mini Dow"), ("RTY", 50.0, "E-mini Russell 2000")))
+                             ("YM", 5.0, "E-mini Dow"), ("RTY", 50.0, "E-mini Russell 2000"),
+                             ("MES", 5.0, "Micro E-mini S&P 500"), ("MNQ", 2.0, "Micro E-mini Nasdaq-100"),
+                             ("M2K", 5.0, "Micro E-mini Russell 2000"), ("MYM", 0.5, "Micro E-mini Dow"))
+) + tuple(
+    # Nikkei 225 on CME (JPY: 500 yen per point; USD: 5 dollars per point). Expiry approximated as the second Friday; CME's
+    # last trading day is the business day before it, and holidays are not modelled. Check against CME before relying on it.
+    {"root": root, "months": [3, 6, 9, 12], "multiplier": mult, "expiry_rule": "second_friday", "contracts": 2,
+     "tz": "America/New_York", "session": "Sun-Fri 18:00-17:00 America/New_York, daily break 17:00-18:00", "name": name}
+    for root, mult, name in (("NIY", 500.0, "Nikkei 225 (yen) on CME"), ("NKD", 5.0, "Nikkei 225 (USD) on CME")))
 
 
 def validate_spec(spec: dict) -> dict:
