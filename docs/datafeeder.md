@@ -101,6 +101,13 @@ the scheduler, the API, the tokens and the MCP server are new (modelled on NewsF
   (which empties the target's tables first). Refused while the daemon runs.
 - **Optional server steps:** `db prepare --create-database` (when the database named in the string is missing and the role may
   create it) and `--timescaledb`. No role is created; that is the DBA's job. Nothing here installs PostgreSQL.
+- **Role for the DBA (`scripts/create_pg_role.sql`):** psql script, idempotent, run as a superuser: `psql -X -h HOST -U postgres -d postgres -v role=datafeeder -v dbname=datafeeder -v set_password=1 [-v skip_create_db=1] [-v with_timescaledb=1] [-v connlimit=20] -f scripts/create_pg_role.sql`.
+  It creates a plain login role (no superuser, createdb, createrole, replication or bypassrls), the database if missing, and grants
+  only CONNECT and CREATE on that database: the backend creates schema `datafeeder_<instance>` itself and then owns it, which covers all
+  its DDL/DML and `create_hypertable`. Advisory locks need no privilege. No rights on `public`. The password is prompted by
+  `\password` (hidden, sent hashed; opt-in with `set_password=1`); the script holds none and never prints one. The role cannot create the TimescaleDB
+  extension (not trusted): `-v with_timescaledb=1` has the superuser do it. Then `datafeeder db use postgres --dsn-stdin`.
+  Test: `tests/test_pg_role_script.py` (static lint always; a live double run with psql only with `DATAFEEDER_TEST_PG_DSN` as superuser).
 - **Tests:** the shared store, auth, lists and collector suites run on both backends. Postgres tests need
   `DATAFEEDER_TEST_PG_DSN` (a local server; each test uses its own schema) and otherwise skip with that reason. Hypertable tests
   also skip unless TimescaleDB is installed in that database.
