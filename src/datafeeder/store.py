@@ -13,6 +13,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from datafeeder import sink
 from datafeeder.clock import Clock, SystemClock
 from datafeeder.errors import ConfigError
 
@@ -75,6 +76,13 @@ CREATE TABLE IF NOT EXISTS lists_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL,
     subject TEXT NOT NULL, old_value TEXT, new_value TEXT
 );
+-- The generic event sink (sink.py): facts waiting to be posted, queued in the transaction that wrote the item, and a few
+-- counters. Empty and unused while the sink is off.
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, subject TEXT NOT NULL, ref TEXT NOT NULL,
+    event_time TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (kind, subject, ref)
+);
+CREATE TABLE IF NOT EXISTS sink_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 DETAIL_MAX = 300
@@ -85,7 +93,7 @@ QUOTE_FIELDS = ("symbol", "ts", "source", "price", "bid", "ask", "volume", "prev
 
 
 TABLES = ("bars", "quotes", "source_health", "settings", "settings_history", "bars_log", "adjustment_events", "levels",
-          "lists", "list_members", "lists_history")
+          "lists", "list_members", "lists_history", "outbox", "sink_state")
 
 
 def _table(name: str) -> str:
@@ -190,8 +198,11 @@ class MarketStore:
     def _write_bars(self, rows, stamp, source) -> int:
         """Replace the current rows and log each changed version (caller holds the lock and the transaction). Returns
         how many bars were logged (new or changed)."""
+        on = self._sink_on()
+        fresh_symbol = bool(on and rows and self.db.execute(
+            "SELECT 1 FROM bars_log WHERE symbol=? AND timeframe=? LIMIT 1", rows[0][:2]).fetchone() is None)
         self._upsert_bars(rows)
-        logged = 0
+        logged, new_ts = 0, []
         for r in rows:
             last = self.db.execute(
                 "SELECT open, high, low, close, volume FROM bars_log WHERE symbol=? AND timeframe=? AND ts=?"
@@ -201,6 +212,12 @@ class MarketStore:
                     "INSERT INTO bars_log (symbol, timeframe, ts, ingest_time, source, open, high, low, close, volume)"
                     " VALUES (?,?,?,?,?,?,?,?,?,?)", (*r[:3], stamp, source, *r[3:]))
                 logged += 1
+            if last is None:
+                new_ts.append(r)
+        if on and new_ts:
+            if fresh_symbol:          # a first backfill announces only its newest bar, not years of history
+                new_ts = [max(new_ts, key=lambda r: r[2])]
+            self._queue([sink.bar_fact(r[0], r[1], r[2]) for r in new_ts], stamp)
         return logged
 
     def _upsert_bars(self, rows) -> None:
@@ -220,6 +237,8 @@ class MarketStore:
                 " tolerance, bars_rewritten) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (symbol, timeframe, stamp, source, event["anchor_ts"], event["old_close"], event["new_close"],
                  event["ratio"], event["tolerance"], changed))
+            if self._sink_on():
+                self._queue([sink.split_fact(symbol, timeframe, stamp, event["ratio"])], stamp)
         return changed
 
     def read_adjustments(self, symbol: str | None = None, limit: int | None = None) -> list[dict]:
@@ -345,6 +364,8 @@ class MarketStore:
             prev = self.db.execute("SELECT consecutive_failures, last_ok_at FROM source_health WHERE source=?",
                                    (source,)).fetchone()
             fails = 0 if ok else (prev["consecutive_failures"] + 1 if prev else 1)
+            if not ok and fails == 1 and self._sink_on():       # the transition to failing, not every failure
+                self._queue([sink.stale_fact(source, prev["last_ok_at"] if prev else "", stamp)], stamp)
             last_ok = stamp if ok else (prev["last_ok_at"] if prev else None)
             self.db.execute(
                 "INSERT INTO source_health (source, ok, detail, at, last_ok_at, consecutive_failures) VALUES (?,?,?,?,?,?) "
@@ -357,3 +378,69 @@ class MarketStore:
             return [{"source": r["source"], "ok": bool(r["ok"]), "detail": r["detail"], "at": r["at"],
                      "last_ok_at": r["last_ok_at"], "consecutive_failures": r["consecutive_failures"]}
                     for r in self.db.execute("SELECT * FROM source_health ORDER BY source")]
+
+    # event sink: outbox and counters (sink.py holds the rules) ------------------------------------------------
+    def _sink_on(self) -> bool:
+        return bool(self.get_setting(sink.URL_KEY))
+
+    def _queue(self, facts, stamp) -> None:
+        """Queue facts inside the caller's open transaction. Over the cap the newest facts are dropped and counted; a fact that
+        could not be built (None) is counted as rejected."""
+        good = [f for f in facts if f is not None]
+        if len(good) < len(facts):
+            self._sink_add("rejected", len(facts) - len(good))
+        room = max(sink.OUTBOX_CAP - self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
+        for f in good[:room]:
+            self.db.execute(
+                "INSERT INTO outbox (kind, subject, ref, event_time, payload, created_at) VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT DO NOTHING",
+                (f["kind"], f["subject"], f["ref"], f["event_time"], json.dumps(f["payload"], sort_keys=True), stamp))
+        if len(good) > room:
+            self._sink_add("dropped_full", len(good) - room)
+
+    def _sink_set(self, **values) -> None:
+        for k, v in values.items():
+            self.db.execute("INSERT INTO sink_state (key, value) VALUES (?,?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                            (k, str(v)))
+
+    def _sink_add(self, key, n) -> None:
+        r = self.db.execute("SELECT value FROM sink_state WHERE key=?", (key,)).fetchone()
+        self._sink_set(**{key: int(r["value"]) + n if r else n})
+
+    def outbox_next(self, limit: int) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self.db.execute(
+                "SELECT id, kind, subject, ref, event_time, payload FROM outbox ORDER BY id LIMIT ?", (int(limit),)).fetchall()]
+
+    def outbox_done(self, ids, *, delivered: int = 0, rejected: int = 0, at, error: str = "") -> None:
+        """Remove rows the receiver took (or refused for good) and update the counters, in one transaction."""
+        with self._lock, self.db:
+            for i in range(0, len(ids), 100):
+                chunk = ids[i:i + 100]
+                self.db.execute(f"DELETE FROM outbox WHERE id IN ({','.join('?' * len(chunk))})", tuple(chunk))
+            if delivered:
+                self._sink_add("delivered", delivered)
+                self._sink_set(last_ok_at=fmt_time(at), last_error="")
+            if rejected:
+                self._sink_add("rejected", rejected)
+                self._sink_set(last_error=error[:200])
+
+    def sink_note(self, *, error: str, at) -> None:
+        with self._lock, self.db:
+            self._sink_set(last_error=error[:200], last_error_at=fmt_time(at))
+
+    def sink_status(self) -> dict:
+        with self._lock:
+            st = {r["key"]: r["value"] for r in self.db.execute("SELECT key, value FROM sink_state")}
+            depth = self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+        return {"on": bool(self.get_setting(sink.URL_KEY)), "url": self.get_setting(sink.URL_KEY),
+                "token_file": self.get_setting(sink.TOKEN_FILE_KEY), "queued": depth, "cap": sink.OUTBOX_CAP,
+                "delivered": int(st.get("delivered", 0)), "dropped_full": int(st.get("dropped_full", 0)),
+                "rejected": int(st.get("rejected", 0)), "last_ok_at": st.get("last_ok_at") or None,
+                "last_error": st.get("last_error") or None, "last_error_at": st.get("last_error_at") or None}
+
+    def sink_clear(self) -> int:
+        with self._lock, self.db:
+            n = self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+            self.db.execute("DELETE FROM outbox")
+            return n

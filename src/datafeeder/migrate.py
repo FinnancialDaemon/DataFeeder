@@ -26,6 +26,8 @@ MARKET = {
     "lists": (("name", "level", "description", "created_at"), "name"),
     "list_members": (("id", "list", "symbol", "added_at", "removed_at"), "id"),
     "lists_history": (("id", "at", "actor", "reason", "subject", "old_value", "new_value"), "id"),
+    "outbox": (("id", "kind", "subject", "ref", "event_time", "payload", "created_at"), "id"),
+    "sink_state": (("key", "value"), "key"),
 }
 AUTH = {
     "tokens": (("id", "name", "scopes", "secret_hash", "prev_hash", "prev_valid_until", "created_at", "expires_at",

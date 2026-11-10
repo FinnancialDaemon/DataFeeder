@@ -18,6 +18,7 @@
     bars SYMBOL [--start D] [--end D] [--limit N]    stored daily bars
     symbols                                          what is stored, per symbol
     quote SYMBOL                                     the last stored quote
+    sink set --url URL --token-file PATH|off [--discard]|status|test   (generic event sink, default off; loopback http only)
     status
     tokens create NAME [--ttl 30d] [--file PATH]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
     db status|use sqlite|postgres|test|prepare|migrate   storage backend (SQLite default, optional PostgreSQL)
@@ -39,7 +40,7 @@ import urllib.request
 from datetime import timedelta
 from pathlib import Path
 
-from datafeeder import config, daemon, dbcmd, dbconfig, futures, lists, settings
+from datafeeder import config, daemon, dbcmd, dbconfig, futures, lists, settings, sink
 from datafeeder import providers as providers_mod
 from datafeeder.auth import AuthStore, parse_ttl
 from datafeeder.clock import SystemClock
@@ -83,6 +84,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _adjust_tolerance(args, store, out)
             if cmd == "contact":
                 return _contact(args, store, out)
+            if cmd == "sink":
+                return _sink(args, store, clock, out)
             if cmd == "collect":
                 return _collect(args, store, clock, fetcher, out)
             if cmd == "bars":
@@ -240,6 +243,44 @@ def _adjust_tolerance(args, store, out):
         return 2
     changed = store.set_setting(settings.ADJUST_TOLERANCE_KEY, value, actor=ACTOR, reason="adjust-tolerance set")
     out(f"bars.adjust_tolerance: {value}" + ("" if changed else " (no change)"))
+    return 0
+
+
+def _sink(args, store, clock, out):
+    """The generic event sink (sink.py): two settings and a local outbox; default off. Nothing here prints the token."""
+    sub = args.sink_cmd
+    if sub == "set":
+        url = sink.check_url(args.url)
+        path = os.path.abspath(os.path.expanduser(args.token_file))
+        sink.read_token(path)                                    # refuses a missing, shared or empty file; content never shown
+        a = store.set_setting(sink.URL_KEY, url, actor="user:cli", reason="sink set")
+        b = store.set_setting(sink.TOKEN_FILE_KEY, path, actor="user:cli", reason="sink set")
+        out(f"event sink on: {url} (token file {path}); facts are queued from now on" if a or b else "event sink unchanged")
+        return 0
+    if sub == "off":
+        store.set_setting(sink.URL_KEY, None, actor="user:cli", reason="sink off")
+        store.set_setting(sink.TOKEN_FILE_KEY, None, actor="user:cli", reason="sink off")
+        left = store.sink_clear() if args.discard else store.sink_status()["queued"]
+        out(f"event sink off; {left} queued fact(s) " + ("discarded" if args.discard else "kept (not sent while off; --discard drops them)"))
+        return 0
+    if sub == "test":
+        url = store.get_setting(sink.URL_KEY)
+        if not url:
+            out("event sink is off (datafeeder sink set --url URL --token-file PATH)")
+            return 1
+        ok, text = sink.probe(url)
+        out(f"event sink test: {'ok' if ok else 'FAILED'} ({text}); one health request, no event sent, token not used")
+        return 0 if ok else 1
+    st = store.sink_status()
+    if not st["on"]:
+        out(f"event sink: off ({st['queued']} queued, {st['dropped_full']} dropped, {st['rejected']} rejected)")
+        return 0
+    out(f"event sink: on, {st['url']}")
+    out(f"  token file: {st['token_file']} ({sink.token_file_state(st['token_file'])})")
+    out(f"  outbox: {st['queued']} queued (cap {st['cap']}, newest dropped beyond it); delivered {st['delivered']}; "
+        f"dropped (cap) {st['dropped_full']}; rejected {st['rejected']}")
+    out(f"  last ok: {st['last_ok_at'] or '-'}; last error: {st['last_error'] or '-'}"
+        + (f" at {st['last_error_at']}" if st["last_error"] else ""))
     return 0
 
 
@@ -605,6 +646,10 @@ def _status(instance, store, clock, out):
         out(f"  {name:12} {state:12} {(h or {}).get('at', '')[:19]}  {(h or {}).get('detail') or ''}")
     if resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[1] == "placeholder":
         out("WARN: no contact set; some data hosts refuse agents without one: datafeeder contact set EMAIL")
+    sk = store.sink_status()
+    if sk["on"]:
+        out(f"event sink: on, {sk['queued']} queued, {sk['dropped_full']} dropped (cap), {sk['rejected']} rejected"
+            + (f"; last error: {sk['last_error']}" if sk["last_error"] else ""))
     pid = daemon.read_pid(instance)
     out(f"daemon: running (pid {pid}, port {instance.port})" if pid else "daemon: not running (datafeeder start)")
     return 0
@@ -834,6 +879,14 @@ def build_parser():
     ss_.add_argument("--tz", required=True, help="IANA time zone of start/end/bars-at")
     ss_.add_argument("--days", required=True, help="weekdays on which a window STARTS, for example sun,mon,tue,wed,thu")
     ss_.add_argument("--bars-at", dest="bars_at", help="local HH:MM of the once-a-day daily-settlement bars fetch, on the --days only (omit: none)")
+    sk = fs.add_parser("sink", help="generic event sink: post facts to one loopback URL (default off)")
+    sks = sk.add_subparsers(dest="sink_cmd", required=True)
+    ssk = sks.add_parser("set", help="turn the sink on (loopback http URL and a mode-600 token file)")
+    ssk.add_argument("--url", required=True)
+    ssk.add_argument("--token-file", required=True, dest="token_file")
+    sks.add_parser("off", help="turn the sink off").add_argument("--discard", action="store_true", help="also drop the queued facts")
+    sks.add_parser("status", help="settings, outbox depth and counters (no secrets)")
+    sks.add_parser("test", help="one health request to the receiver; sends no event")
     fs.add_parser("quote", help="the last stored quote").add_argument("symbol")
     fs.add_parser("status", help="bar counts, provider health, daemon state")
     m = fs.add_parser("mcp", help="MCP tool server on stdio for agents (read-only, needs the [mcp] extra)")

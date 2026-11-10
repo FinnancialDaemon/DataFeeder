@@ -203,6 +203,25 @@ Purpose: the overnight moves of ES and NQ (YM, RTY addable) hint at the next US 
 - **Not done.** Exchange holidays and half days are not modelled (the window runs on the weekdays given); no continuous or roll-adjusted series; a provider's daily bar may not be the official settlement; the time zone
   lookup needs the system tz database (`zoneinfo`; no `tzdata` dependency was added); expiry is by rule, not a calendar of listed contracts; only the `third_friday` and `second_friday` rules exist (`second_friday` is an approximation: CME's last trading day is the business day before; holidays not modelled; check against CME); no retention policy for overnight quotes.
 
+## Event sink (publisher side; decision 2026-11-09, built 2026-11-10; `sink.py`, `store.py`, `daemon.py`)
+DataFeeder can tell one local receiver "something new happened". The core is generic: it knows a URL and a token file, not
+what listens (EventHub is the intended receiver, but nothing here names or imports it; a test enforces that).
+- **Settings, CLI only, default OFF:** `datafeeder sink set --url U --token-file P`, `sink off [--discard]`, `sink status`, `sink test`.
+  Stored as settings `sink.url` and `sink.token_file` (history rows as every setting; the path is stored, the token never is).
+  The URL must be plain `http`, a loopback host (`127.0.0.0/8`, `::1`, `localhost`), with an explicit port, no user info/query/fragment;
+  it is the base (`http://127.0.0.1:8704/v1`), re-validated before every request. The token file must be a regular file, mode 600,
+  one printable line; it is read for each request and never stored, printed, logged or put in an error, argv or API output.
+  `sink test` does one `GET <url>/health` without the token and sends no event. `setup.sh` is untouched: it adopts no default.
+- **Facts** (source name `datafeeder`, bound to the token by the receiver; keys exactly as EventHub's seed registry):
+  `bar` (subject symbol, ref `TIMEFRAME:TS`, payload `ts`, `timeframe`) for each bar first logged (revisions and unchanged refetches announce nothing; the very first backfill of a symbol announces only its newest bar, not the history);
+  `split` (subject symbol, ref `TIMEFRAME:detected_at`, payload `effective`, `ratio_from`, `ratio_to`) when the collector re-adjusts a history: `effective` is the UTC day the re-adjustment was DETECTED here, not the exchange date (unknown to this feeder), and the ratio is the measured old/new close written `1:x` or `x:1`, not rounded to a nice split;
+  `source_stale` (subject and payload `provider`, ref the onset time, payload `last_ok`, empty when it never worked) once per transition from working to failing, not per failure; provider detail text never leaves. Strings are capped at 512 characters; no outside text.
+- **Outbox** (tables `outbox`, `sink_state`; both backends; included in `db migrate`): facts are inserted in the same transaction as the bar, split or health row, so a fact is never lost and never invented, and only while the sink is on. Unique on `(kind, subject, ref)`.
+  Cap 10,000 rows: beyond it the NEWEST facts are dropped (older ones are kept, ingestion is unaffected) and counted in `dropped_full`, shown by `sink status` and `datafeeder status`. A fact the receiver could never take (a subject it would refuse) is counted in `rejected`.
+- **Drain** (a daemon thread, re-reading the settings each cycle so the CLI takes effect without a restart): posts the oldest rows, at most 100 per request, `{"events": [...]}` with the bearer token; deletes them after a 200 (the receiver dedupes on `(source, kind, ref, subject)`, so a retry is safe). Network error, timeout (5 s), 5xx, 401, 429: keep everything, back off 1 s doubling to 300 s, one log line per outage. 400/403/413/422 refuses the whole batch on the EventHub side, so the batch is bisected down to the offending fact, which is deleted and counted in `rejected`. The store lock is never held during network I/O.
+- **Not done:** no recovery event, no per-kind switch, no per-fact age limit in the outbox, the outbox is not exposed on the REST API or MCP.
+- **Tests:** `tests/test_sink.py` (fake loopback receiver; store tests run on both backends; one end-to-end run against the real EventHub daemon when its binary exists at the sibling path). Mutation checks run by hand, each caught: token appended to an error text, host check removed, store lock held during the POST, commit inside the queue step (breaks the shared transaction), a stale fact on every failure.
+
 ## REST API, tokens, MCP
 See `datafeeder_api.md` and `mcp.md`. Same machinery as NewsFeeder: stdlib HTTP server on loopback, `Bearer df_<id>_<secret>`
 tokens (only the SHA-256 of the secret is stored, file mode 600, max 90 days, rotation with grace, audit table), per-token rate

@@ -9,7 +9,7 @@ import os
 import signal
 import threading
 
-from datafeeder import futures as futures_mod, lists, settings
+from datafeeder import futures as futures_mod, lists, settings, sink
 from datafeeder.api import FeederContext, make_server
 from datafeeder.clock import SystemClock
 from datafeeder.crawler import Scheduler
@@ -111,8 +111,10 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
     lost = threading.Event()
     collector = threading.Thread(target=_schedule_thread, args=(cfg, store, clock, stop, poll_s, out, lost), name="scheduler", daemon=True)
     serving = threading.Thread(target=server.serve_forever, name="datafeeder-api", daemon=True)
+    drain = threading.Thread(target=sink.drain_loop, args=(store, clock, stop, out, poll_s), name="event-sink", daemon=True)
     bound = server.server_address[1]
     collector.start()
+    drain.start()
     serving.start()
     out(f"datafeeder up on 127.0.0.1:{bound} (instance {instance.name})")
     if on_ready:
@@ -121,6 +123,7 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
     server.shutdown()
     server.server_close()
     collector.join(timeout=30)
+    drain.join(timeout=sink.HTTP_TIMEOUT_S + 5)
     serving.join(timeout=5)
     store.close()
     out("datafeeder stopped")

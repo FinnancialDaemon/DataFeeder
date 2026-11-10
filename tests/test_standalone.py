@@ -7,7 +7,7 @@ import pytest
 
 pytestmark = pytest.mark.unit
 SRC = Path(__file__).resolve().parents[1] / "src" / "datafeeder"
-FORBIDDEN_IMPORTS = ("trading", "ledger", "newsfeeder")
+FORBIDDEN_IMPORTS = ("trading", "ledger", "newsfeeder", "eventhub")
 
 
 def test_no_module_imports_the_trading_system_or_the_news_feeder():

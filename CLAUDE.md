@@ -17,7 +17,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
   `collector.py` (bars backfill then incremental, quote), `futures.py` (futures symbols, specs, `front` alias, overnight schedule; settings only, no tables), `lists.py` (ticker lists and levels: the user's collection plan, CLI-managed, REST/MCP read-only), `providers.py` (adapters behind a small interface; `cboe` for stocks, `yahoo` for the futures front contract only),
   `fetch.py` (HTTP fetcher with domain allow-list, symbol check, contact), `store.py` (`market.db`, SQLite store), `settings.py`, `cli.py`,
   storage backend (optional Postgres): `dbconfig.py` (which backend, DSN secrecy, `open_store`), `pgdb.py` + `pgstore.py` (Postgres store; imported only when active), `migrate.py`, `dbcmd.py` (`datafeeder db ...`),
-  `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
+  `sink.py` (generic event sink: fact builders, URL/token checks, drain loop; outbox tables live in the store), `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
 - `install.sh` (venv from the lock files, package, `pip check`) and `setup.sh` (wizard over the CLI; same interface as NewsFeeder's), repo root; `docs/install.md`.
 - `skills/datafeeder/SKILL.md`: how an agent should read prices.
 - `tests/`: pytest, no network (a guard blocks everything but loopback).
@@ -32,7 +32,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
   home; never point tests or experiments at a real home you care about. Secrets (tokens) stay outside the repo.
 
 ## Rules (do not weaken without asking)
-- **Standalone:** import nothing from the trading system, NewsFeeder or any other project (a test enforces it); call no other component.
+- **Standalone:** import nothing from the trading system, NewsFeeder or any other project (a test enforces it, `eventhub` included); call no other component, with ONE exception: the generic **event sink** (`sink.py`): two settings, a loopback `http` URL and a mode-600 token-file path, set only by `datafeeder sink set` (default OFF), plus the local `outbox`. The core never names the receiver and never imports it. The sink posts facts (ids, times, symbols only; no outside text) to that URL and nothing else; the token is read from its file per request and never stored, printed, logged or put in an error, argv or API output; a non-loopback URL is refused.
 - **Read-only API:** no write route, ever. What is collected (providers, intervals, backfill window, domains, watchlist, contact)
   is changed only by the person at the CLI and is stored in `market.db`, never as constants in code. Futures instruments, roll days and the overnight schedule
   are the same kind of setting (`datafeeder futures ...`) with no default; `front` is an error until roll days are set. Nothing is enabled by
@@ -52,6 +52,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
   database (advisory lock). `psycopg` is an optional extra: the core and its tests must run without importing it.
 - Postgres tests need `DATAFEEDER_TEST_PG_DSN` (local server, throwaway schemas) and skip otherwise; never point them at data you care about.
 - `install.sh`/`setup.sh`: idempotent, no sudo, no system pip, never print a token or a DSN, never enable or choose anything for the user (an empty answer skips, which keeps SQLite); the only network steps are the explicit `--collect-once` and, only if the user chooses PostgreSQL, the connection to their own server. Tests: `tests/test_install_setup.py` (stubbed python, temp home).
+- **Event sink rules (tested, `tests/test_sink.py`):** facts are queued inside the transaction that writes the item (bars, splits, provider-health transitions) and only while the sink is on; the drain thread never holds the store lock during network I/O and never blocks ingestion; the outbox is capped (10,000; newest dropped, counted, shown in `status`); payload keys are exactly the receiver's registry keys. Do not add publishing anywhere else.
 - Keep `docs/datafeeder_api.md` in sync with `api.py`; every change ships with tests.
 
 ## Working style
