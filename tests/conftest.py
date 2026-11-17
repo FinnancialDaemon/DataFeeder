@@ -16,6 +16,9 @@ def temp_home(tmp_path, monkeypatch):
     monkeypatch.setenv("DATAFEEDER_HOME", str(home))
     for var in ("DATAFEEDER_PORT", "DATAFEEDER_INSTANCE", "DATAFEEDER_CONTACT", "DATAFEEDER_DB_URL"):
         monkeypatch.delenv(var, raising=False)
+    # PostgreSQL is the product default; the fast unit tests run on SQLite, forced here. Tests of the default itself
+    # remove this variable (see tests/test_backend.py).
+    monkeypatch.setenv("DATAFEEDER_DB_URL", "sqlite")
     return home
 
 

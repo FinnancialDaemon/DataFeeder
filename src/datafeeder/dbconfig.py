@@ -1,4 +1,9 @@
-"""Which storage backend is active, and how to open it. Exactly one per instance: SQLite (default) or PostgreSQL.
+"""Which storage backend is active, and how to open it. Exactly one per instance: PostgreSQL (the default, with TimescaleDB
+where the server has it) or SQLite (explicit opt-in: `datafeeder db use sqlite`, and the fast unit tests).
+
+A new instance (no `backend.json`, no `market.db` on disk) is PostgreSQL; without a connection string it fails with a message
+saying how to set one, and never falls back to SQLite silently. An instance that already has a `market.db` and no explicit
+choice keeps running on SQLite (and can be copied with `datafeeder db migrate`).
 
 The choice is a small bootstrap file outside any database (`<instance>/backend.json`), written by `datafeeder db use`.
 `DATAFEEDER_DB_URL` overrides it (tests, containers): a `postgresql://...` URL selects Postgres, `sqlite` forces SQLite.
@@ -17,7 +22,7 @@ from datafeeder.errors import ConfigError
 
 ENV_URL = "DATAFEEDER_DB_URL"
 KINDS = ("sqlite", "postgres")
-EXTRA_HINT = "the PostgreSQL backend needs the 'postgres' extra: ./install.sh --with-postgres (or: .venv/bin/pip install -e '.[postgres]')"
+EXTRA_HINT = "the PostgreSQL backend needs the 'postgres' extra: re-run ./install.sh (it installs it unless --no-postgres was given), or: .venv/bin/pip install -r requirements-postgres.lock && .venv/bin/pip install -e '.[postgres]'"
 _URI = re.compile(r"^postgres(ql)?://", re.I)
 _KV_PASSWORD = re.compile(r"(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|\S+)", re.I)
 
@@ -143,14 +148,19 @@ def load_dsn(instance) -> str:
     try:
         mode = path.stat().st_mode
     except FileNotFoundError:
-        raise ConfigError(f"no connection string: put it in {path} (mode 600) with 'datafeeder db use postgres --dsn-stdin'") from None
+        raise ConfigError(
+            "no PostgreSQL connection string is configured, and PostgreSQL is the default backend. Set it with "
+            f"'datafeeder db use postgres --dsn-stdin' (it is kept in {path}, mode 600) or the environment variable "
+            f"{ENV_URL}=postgresql://USER:PASSWORD@HOST:5432/DBNAME. To use SQLite instead, choose it explicitly: "
+            "'datafeeder db use sqlite'") from None
     if mode & (stat.S_IRWXG | stat.S_IRWXO):
         raise ConfigError(f"{path} must not be readable by others: chmod 600 {path}")
     return check_dsn(path.read_text())
 
 
 def resolve(instance) -> Backend:
-    """The active backend: DATAFEEDER_DB_URL, else backend.json, else SQLite."""
+    """The active backend: DATAFEEDER_DB_URL, else backend.json, else (no choice made) the SQLite file an existing instance
+    already has, else PostgreSQL (the default; a missing connection string is an error, never a silent SQLite)."""
     env = os.environ.get(ENV_URL, "").strip()
     if env:
         if env.lower() in ("sqlite", "sqlite:"):
@@ -159,7 +169,11 @@ def resolve(instance) -> Backend:
     kind = read_choice(instance)
     if kind == "postgres":
         return Backend("postgres", "backend.json", load_dsn(instance), schema_name(instance.name))
-    return Backend("sqlite", "backend.json" if kind else "default")
+    if kind == "sqlite":
+        return Backend("sqlite", "backend.json")
+    if instance.market_db.exists():
+        return Backend("sqlite", "existing market.db (no backend chosen; copy it with: datafeeder db migrate --from sqlite --to postgres)")
+    return Backend("postgres", "default", load_dsn(instance), schema_name(instance.name))
 
 
 # ---- opening ---------------------------------------------------------------------------------------------------------

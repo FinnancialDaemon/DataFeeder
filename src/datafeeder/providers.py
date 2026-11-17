@@ -111,7 +111,7 @@ class CboeProvider:
 # Yahoo's terms forbid automated access without permission: personal research use, at the user's own risk, can break any time.
 YAHOO_HOST = "query1.finance.yahoo.com"
 YAHOO_CHART = f"https://{YAHOO_HOST}/v8/finance/chart"
-YAHOO_ROOTS = ("ES", "NQ", "YM", "RTY", "NIY", "NKD", "MES", "MNQ", "M2K", "MYM")   # verified to return daily bars and intraday
+YAHOO_ROOTS = ("ES", "NQ", "YM", "NIY", "NKD", "MES", "MNQ", "MYM")   # verified to return daily bars and intraday
 _MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
 _NAME_MONTH_RE = re.compile(r"\b(" + "|".join(_MONTHS) + r")[a-z]*[ -]+(\d{4}|\d{2})\b", re.IGNORECASE)
 

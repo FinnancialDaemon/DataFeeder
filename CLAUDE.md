@@ -1,7 +1,7 @@
 # DataFeeder
 
 Standalone market-prices service: collects daily bars and quote snapshots from the providers the user enables, stores them
-in its own SQLite `market.db` (or, optionally, PostgreSQL/TimescaleDB: one backend per instance), serves them over a **read-only REST API** (`/v1`, default port 8703) and to agents over an
+in PostgreSQL (TimescaleDB where available; **the default backend since 2026-11-16**, one backend per instance, needs a connection string: a new instance without one fails with a message, never a silent SQLite) or, as an explicit opt-in (`datafeeder db use sqlite`; also the fast unit tests), in its own SQLite `market.db`; serves them over a **read-only REST API** (`/v1`, default port 8703) and to agents over an
 **MCP server and skill** (`datafeeder mcp`). It does nothing else: no news, no indicators, no scores, no charts, no analysis, no orders.
 
 Read first: `README.md`, `docs/datafeeder.md` (design, decisions, status), `docs/datafeeder_api.md` (REST contract),
@@ -14,7 +14,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
 
 ## Layout
 - `src/datafeeder/`: `api.py` (REST), `auth.py` (`df_...` tokens, `datafeeder-auth.db`), `crawler.py` (scheduler),
-  `collector.py` (bars backfill then incremental, quote), `futures.py` (futures symbols, specs, `front` alias, overnight schedule; settings only, no tables), `lists.py` (ticker lists and levels: the user's collection plan, CLI-managed, REST/MCP read-only), `providers.py` (adapters behind a small interface; `cboe` for stocks, `yahoo` for the futures front contract only),
+  `collector.py` (bars backfill then incremental, quote), `futures.py` (futures symbols, specs, `front` alias, fetch schedule: a few local times a day; settings only, no tables), `market.py` (the market clock: pure `phase_at` standard|afterhours|paused with DST and holidays, plus its stored settings `market.*`; `datafeeder market ...`; quotes of levels and the legacy watchlist follow it, bars levels and futures do not), `lists.py` (ticker lists and levels: the user's collection plan, CLI-managed, REST/MCP read-only), `providers.py` (adapters behind a small interface; `cboe` for stocks, `yahoo` for the futures front contract only),
   `fetch.py` (HTTP fetcher with domain allow-list, symbol check, contact), `store.py` (`market.db`, SQLite store), `settings.py`, `cli.py`,
   storage backend (optional Postgres): `dbconfig.py` (which backend, DSN secrecy, `open_store`), `pgdb.py` + `pgstore.py` (Postgres store; imported only when active), `migrate.py`, `dbcmd.py` (`datafeeder db ...`),
   `sink.py` (generic event sink: fact builders, URL/token checks, drain loop; outbox tables live in the store), `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
@@ -25,7 +25,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
 ## Environment
 - Python 3.12, always in `.venv` (never install into system Python): `python3.12 -m venv .venv`,
   `.venv/bin/pip install -r requirements.lock -r requirements-mcp.lock && .venv/bin/pip install -e '.[test,mcp]'`
-  (add `-r requirements-postgres.lock` and the `postgres` extra only to use or test PostgreSQL).
+  (also `-r requirements-postgres.lock` and the `postgres` extra: PostgreSQL is the default backend, `./install.sh` installs them unless `--no-postgres`; the test suite forces SQLite via `DATAFEEDER_DB_URL=sqlite` in `tests/conftest.py`, Postgres tests need `DATAFEEDER_TEST_PG_DSN`).
 - `./install.sh` then `./setup.sh` do the above (`docs/install.md`). Run tests with `.venv/bin/pytest` (fast, all offline). Dependencies are pinned; ask before adding one and pin it
   in `pyproject.toml` and the lock files.
 - Data lives outside the repo: `DATAFEEDER_HOME` (default `~/.datafeeder`), instance via `--instance`. Tests use a temp
@@ -34,7 +34,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
 ## Rules (do not weaken without asking)
 - **Standalone:** import nothing from the trading system, NewsFeeder or any other project (a test enforces it, `eventhub` included); call no other component, with ONE exception: the generic **event sink** (`sink.py`): two settings, a loopback `http` URL and a mode-600 token-file path, set only by `datafeeder sink set` (default OFF), plus the local `outbox`. The core never names the receiver and never imports it. The sink posts facts (ids, times, symbols only; no outside text) to that URL and nothing else; the token is read from its file per request and never stored, printed, logged or put in an error, argv or API output; a non-loopback URL is refused.
 - **Read-only API:** no write route, ever. What is collected (providers, intervals, backfill window, domains, watchlist, contact)
-  is changed only by the person at the CLI and is stored in `market.db`, never as constants in code. Futures instruments, roll days and the overnight schedule
+  is changed only by the person at the CLI and is stored in `market.db`, never as constants in code. Futures instruments, roll days and the fetch schedule
   are the same kind of setting (`datafeeder futures ...`) with no default; `front` is an error until roll days are set. Nothing is enabled by
   default and there is no default interval (a provider's `--interval` is optional: it only schedules the legacy watchlist; levels have their own); shipped examples are labelled "example, not a recommendation".
 - **Mechanism vs politics:** this repo provides mechanism; the user decides which providers, intervals, domains and symbols.
@@ -44,14 +44,14 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
 - **MCP:** every tool is one GET route; a test requires a tool or a written reason per REST route. Never add a tool that
   writes, handles tokens or changes settings. The token never appears in a result, error or log.
 - The `mcp` package is an optional extra; the core must run (and its tests pass) without importing it.
-- `market.db` (SQLite, the default) keeps the `bars` and `quotes` layout of the trading system's old series store; do not change those tables.
+- `market.db` (SQLite, opt-in or an existing instance) keeps the `bars` and `quotes` layout of the trading system's old series store; do not change those tables.
   PostgreSQL keeps the same columns and semantics (types may differ; the only addition is the hidden `ts_utc` key column and `bars_log.seq`).
 - **One storage backend per instance, never both.** `datafeeder db use` / `DATAFEEDER_DB_URL` choose it; data moves only by the explicit,
   verified `db migrate`. Every store feature must work on both (the shared tests run on both). The Postgres DSN lives only in `<home>/secrets/`
   (mode 600) or the environment: never in a database, repo, log, error, API output, command line or script output. One writer per Postgres
   database (advisory lock). `psycopg` is an optional extra: the core and its tests must run without importing it.
 - Postgres tests need `DATAFEEDER_TEST_PG_DSN` (local server, throwaway schemas) and skip otherwise; never point them at data you care about.
-- `install.sh`/`setup.sh`: idempotent, no sudo, no system pip, never print a token or a DSN, never enable or choose anything for the user (an empty answer skips, which keeps SQLite); the only network steps are the explicit `--collect-once` and, only if the user chooses PostgreSQL, the connection to their own server. Tests: `tests/test_install_setup.py` (stubbed python, temp home).
+- `install.sh`/`setup.sh`: idempotent, no sudo, no system pip, never print a token or a DSN, never enable or choose anything for the user (an empty answer skips, which keeps the backend as it is); the only network steps are the explicit `--collect-once` and, only if the user chooses PostgreSQL, the connection to their own server. Tests: `tests/test_install_setup.py` (stubbed python, temp home).
 - **Event sink rules (tested, `tests/test_sink.py`):** facts are queued inside the transaction that writes the item (bars, splits, provider-health transitions) and only while the sink is on; the drain thread never holds the store lock during network I/O and never blocks ingestion; the outbox is capped (10,000; newest dropped, counted, shown in `status`); payload keys are exactly the receiver's registry keys. Do not add publishing anywhere else.
 - Keep `docs/datafeeder_api.md` in sync with `api.py`; every change ships with tests.
 

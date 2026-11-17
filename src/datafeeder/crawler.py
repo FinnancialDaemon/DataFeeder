@@ -9,6 +9,7 @@ import threading
 from dataclasses import dataclass
 from datetime import timedelta
 
+from datafeeder import market as market_mod
 from datafeeder.collector import Report, collect
 from datafeeder.errors import FeedError
 from datafeeder.lists import legacy_skips
@@ -16,6 +17,8 @@ from datafeeder.providers import make_provider
 
 BACKOFF_CAP_S = 86400.0      # mechanism limit on retry spacing, not a user preference
 JITTER_FRACTION = 0.1
+RETRY_S = 300.0             # futures: wait before retrying a failed scheduled fetch (mechanism limit)
+MAX_TRIES = 3               # futures: attempts per scheduled slot
 
 
 @dataclass
@@ -33,13 +36,17 @@ class ProviderConfig:
 
 
 class Scheduler:
-    def __init__(self, store, fetcher, clock, providers, watchlist=None, levels=None, futures=None, *, rng=random.random):
+    def __init__(self, store, fetcher, clock, providers, watchlist=None, levels=None, futures=None, *, rng=random.random, market=None):
         self.store, self.fetcher, self.clock = store, fetcher, clock
         self._providers, self._watchlist, self._levels, self._rng = providers, watchlist, levels, rng
         self._futures = futures                  # callable (or value): futures.plan(store, now) or None
         self._bars_day: dict[str, str] = {}      # futures bars: the local date they last succeeded for
         self._due: dict[str, object] = {}        # provider -> next due datetime
         self._failures: dict[str, int] = {}
+        self._market = market                    # callable now -> market.Phase, or None (no market schedule: nothing is gated)
+        self._last_phase: str | None = None
+        self._gated: set[str] = set()            # keys whose cadence follows the market phase (quote levels, legacy providers)
+        self._fut: dict[tuple[str, str], dict] = {}     # futures fetch slots: (local date, HH:MM) -> {"done", "tries", "next"}
 
     def _configs(self) -> list[ProviderConfig]:
         raw = self._providers() if callable(self._providers) else self._providers
@@ -55,16 +62,51 @@ class Scheduler:
         raw = self._levels() if callable(self._levels) else self._levels
         return list(raw or [])
 
+    # -- the market phase (market.py): quotes follow it, bars and futures do not --------------------------------------------
+    def _phase(self):
+        if self._market is None:
+            return None
+        try:
+            return self._market(self.clock.now())
+        except Exception as e:      # a broken market setting must not stop collection; it shows up as failing health
+            try:
+                self.store.record_source_health("market:clock", False, f"{type(e).__name__}: {e}", self.clock.now())
+            except Exception:
+                pass
+            return None
+
+    def _cadence(self, key: str, interval_s: float, gated: bool) -> float | None:
+        """The interval that applies now to `key`, or None when the market phase says paused. Ungated keys keep their interval."""
+        if not gated:
+            return interval_s
+        self._gated.add(key)
+        phase = self._phase()
+        return interval_s if phase is None else market_mod.interval_for(phase, interval_s)
+
+    def _follow_phase(self) -> None:
+        """On a phase change, gated keys become due at once (standard speed restored at the lead time; the first after-hours run
+        right after the close) instead of waiting out an interval that belonged to the previous phase."""
+        phase = self._phase()
+        if phase is None:
+            return
+        if self._last_phase is not None and phase.name != self._last_phase:
+            for key in self._gated:
+                self._due.pop(key, None)
+        self._last_phase = phase.name
+
     def due_levels(self) -> list[dict]:
         now = self.clock.now()
-        return [p for p in self._level_plans() if p["interval_s"] > 0 and self._due.get(f"level:{p['name']}", now) <= now]
+        return [p for p in self._level_plans() if p["interval_s"] > 0 and self._due.get(f"level:{p['name']}", now) <= now
+                and self._cadence(f"level:{p['name']}", p["interval_s"], p["kind"] != "bars") is not None]
 
     def due(self) -> list[ProviderConfig]:
         now = self.clock.now()
-        return [c for c in self._configs() if c.enabled and c.interval_s > 0 and self._due.get(c.name, now) <= now]
+        return [c for c in self._configs() if c.enabled and c.interval_s > 0 and self._due.get(c.name, now) <= now
+                and self._cadence(c.name, c.interval_s, True) is not None]
 
     def tick(self) -> dict[str, Report]:
         """Run every enabled provider that is due once. Returns a report per provider that ran."""
+        self._follow_phase()
         symbols = self._watch()
         reports = {cfg.name: self.run_provider(cfg, symbols) for cfg in self.due()}
         reports.update({f"level:{p['name']}": self.run_level(p) for p in self.due_levels()})
@@ -83,30 +125,42 @@ class Scheduler:
         return plan or None
 
     def run_futures(self, force: bool = False) -> dict[str, Report]:
-        """The overnight futures schedule (futures.plan). Quotes: inside the user's window, every `interval_s`. Bars: once per
-        local date, from `bars_at` on, retried at the interval until one run works. `force` (collect once) ignores window and
-        clock and runs both kinds now."""
+        """The scheduled futures fetches (futures.plan): at each of the user's times (local to the schedule's zone, on its weekdays)
+        once per local date, both quotes and daily bars in one pass. A slot whose time has passed runs once even late (a daemon
+        restart); a failed one is retried after RETRY_S, at most MAX_TRIES times. `force` (collect once) runs one pass now."""
         plan, out = self._futures_plan(), {}
         if plan is None:
             return out
-        now = self.clock.now()
-        for kind, key, kinds in (("quotes", "futures:quotes", ("quote",)), ("bars", "futures:bars", ("bars",))):
-            if kind == "quotes":
-                ready = plan["in_window"]
-            else:
-                ready = plan["bars_due"] and self._bars_day.get(key) != plan["local_date"]
-            if not force and not (ready and self._due.get(key, now) <= now):
-                continue
+        now, key = self.clock.now(), "futures:fetch"
+        if force:
+            slots = [(plan["local_date"], "forced")]
+        else:
+            self._fut = {k: v for k, v in self._fut.items() if k[0] == plan["local_date"]}      # forget past dates
+            slots = [(plan["local_date"], at) for at in plan["due_times"]
+                     if not self._fut.get((plan["local_date"], at), {}).get("done")
+                     and self._fut.get((plan["local_date"], at), {}).get("next", now) <= now]
+        for slot in slots[:1]:                      # one pass covers every slot that is due
             try:
                 provider = make_provider(plan["adapter"])
                 rep = collect(plan["symbols"], self.store, provider, self.fetcher, self.clock,
-                              backfill_days=plan.get("backfill_days"), kinds=kinds)
+                              backfill_days=plan.get("backfill_days"), kinds=("bars", "quote"))
             except FeedError as e:
                 rep = Report(symbols_failed=1, errors=[str(e)])
             rep.provider = key
-            if kind == "bars" and rep.symbols_ok:      # a contract that fails (not listed yet) is reported, not retried all day for the rest
-                self._bars_day[key] = plan["local_date"]
-            self._finish(key, plan["interval_s"], rep, plan["symbols"], now)
+            if not force:
+                for at in plan["due_times"]:
+                    st = self._fut.setdefault((plan["local_date"], at), {"done": False, "tries": 0})
+                    if st["done"] or st.get("next", now) > now:
+                        continue
+                    st["tries"] += 1
+                    if not rep.failed or st["tries"] >= MAX_TRIES:
+                        st["done"] = True
+                    else:
+                        st["next"] = now + timedelta(seconds=RETRY_S)
+            try:
+                self.store.record_source_health(key, rep.ok, rep.summary(), now)
+            except Exception:
+                pass
             out[key] = rep
         return out
 
@@ -137,7 +191,7 @@ class Scheduler:
         except FeedError as e:
             rep = Report(symbols_failed=1, errors=[str(e)])
         rep.provider = key
-        self._finish(key, plan["interval_s"], rep, plan["symbols"], now)
+        self._finish(key, self._cadence(key, plan["interval_s"], plan["kind"] != "bars") or plan["interval_s"], rep, plan["symbols"], now)
         return rep
 
     def run_provider(self, cfg: ProviderConfig, symbols: list[str], dedupe: bool = True) -> Report:
@@ -149,7 +203,7 @@ class Scheduler:
             rep.provider = cfg.name
         except FeedError as e:
             rep = Report(provider=cfg.name, symbols_failed=1, errors=[str(e)])
-        self._finish(cfg.name, cfg.interval_s, rep, symbols, now)
+        self._finish(cfg.name, self._cadence(cfg.name, cfg.interval_s, True) or cfg.interval_s, rep, symbols, now)
         return rep
 
     def _finish(self, key: str, interval_s: float, rep: Report, symbols, now) -> None:

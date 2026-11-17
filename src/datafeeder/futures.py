@@ -7,8 +7,8 @@ Symbols (stock symbols are unchanged and still checked by `fetch.check_symbol`):
     collected, and it is NOT a continuous or back-adjusted series: it is the current front contract's own bars.
 
 Mechanism vs politics: which instruments exist (root, month cycle, multiplier, expiry rule, how many contracts to collect, time
-zone, session text), the roll rule (`roll_days`: roll N days before expiry) and the overnight schedule (provider, interval,
-window, days, time of the daily-settlement fetch) are the user's choices, stored in `market.db` settings and changed only at
+zone, session text), the roll rule (`roll_days`: roll N days before expiry) and the fetch schedule (provider, zone and the
+local times of day, each with its weekdays; each fetch takes quotes and daily bars) are the user's choices, stored in `market.db` settings and changed only at
 the CLI. Nothing here is enabled by default: roll days and the schedule have NO default (front is an error until roll days
 are set; nothing is collected until a schedule is set). `EXAMPLE_INSTRUMENTS` is a shipped list, "example, not a
 recommendation"; the contract specs in it are an editable starting point, not policy. `EXPIRY_RULES` is mechanism: the rule a
@@ -33,10 +33,14 @@ FRONT = "front"
 MONTH_CODES = "FGHJKMNQUVXZ"        # CME month letters, January to December (for adapters that need a vendor code)
 MAX_ROLL_DAYS = 90
 MAX_CONTRACTS = 12
-MIN_INTERVAL_S = 60
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)\Z")
 EXAMPLE_LABEL = "example, not a recommendation"
+# Example seed for `futures schedule set` when no --at is given (example, not a recommendation): twice per night, New York time,
+# shortly after the Globex evening open (Sun-Thu) and before the US stock open (Mon-Fri). Editable; stored with the schedule.
+EXAMPLE_TZ = "America/New_York"
+EXAMPLE_FETCHES = ({"at": "18:15", "days": [0, 1, 2, 3, 6]}, {"at": "08:00", "days": [0, 1, 2, 3, 4]})
+MAX_FETCHES = 12
 
 
 class FuturesError(DataFeederError):
@@ -117,9 +121,9 @@ EXAMPLE_INSTRUMENTS = tuple(
     {"root": root, "months": [3, 6, 9, 12], "multiplier": mult, "expiry_rule": "third_friday", "contracts": 2,
      "tz": "America/New_York", "session": "Sun-Fri 18:00-17:00 America/New_York, daily break 17:00-18:00", "name": name}
     for root, mult, name in (("ES", 50.0, "E-mini S&P 500"), ("NQ", 20.0, "E-mini Nasdaq-100"),
-                             ("YM", 5.0, "E-mini Dow"), ("RTY", 50.0, "E-mini Russell 2000"),
+                             ("YM", 5.0, "E-mini Dow"),
                              ("MES", 5.0, "Micro E-mini S&P 500"), ("MNQ", 2.0, "Micro E-mini Nasdaq-100"),
-                             ("M2K", 5.0, "Micro E-mini Russell 2000"), ("MYM", 0.5, "Micro E-mini Dow"))
+                             ("MYM", 0.5, "Micro E-mini Dow"))
 ) + tuple(
     # Nikkei 225 on CME (JPY: 500 yen per point; USD: 5 dollars per point). Expiry approximated as the second Friday; CME's
     # last trading day is the business day before it, and holidays are not modelled. Check against CME before relying on it.
@@ -215,8 +219,15 @@ def roll_days(store) -> int | None:
 
 
 def schedule(store) -> dict | None:
+    """The stored schedule. One saved before 2026-11 (an overnight window with an interval) has no `fetches`: it reads as the
+    example fetch times with `migrated` true, until the person sets a schedule again."""
     value = store.get_setting(SCHEDULE_KEY, None)
-    return dict(value) if isinstance(value, dict) else None
+    if not isinstance(value, dict):
+        return None
+    out = dict(value)
+    if "fetches" not in out:
+        out = {"provider": out.get("provider"), "tz": out.get("tz") or EXAMPLE_TZ, "fetches": [dict(f) for f in EXAMPLE_FETCHES], "migrated": True}
+    return out
 
 
 def _save(store, key, value, actor, reason) -> bool:
@@ -284,22 +295,32 @@ def _hhmm(text, what) -> str:
     return text
 
 
-def make_schedule(provider, interval_s, start, end, tz, days, bars_at=None) -> dict:
-    """A validated schedule. `start`/`end` are local times at `tz`; an overnight window has start later than end (18:00 to 09:30).
-    `days` are the weekdays on which a window STARTS (Sunday to Thursday evenings give Monday to Friday mornings). `bars_at`
-    is the local time of the once-a-day daily-settlement fetch (omit it to collect no bars on a schedule)."""
+def parse_fetches(texts) -> list[dict]:
+    """['18:15=sun,mon,tue,wed,thu', '08:00=mon,tue,wed,thu,fri', '12:00'] -> [{"at", "days"}]. A bare HH:MM means every day."""
+    out = []
+    for t in texts:
+        at, _, days = str(t).partition("=")
+        out.append({"at": at.strip(), "days": parse_days(days) if days.strip() else list(range(7))})
+    return out
+
+
+def make_schedule(provider, tz, fetches=None) -> dict:
+    """A validated schedule: the provider, the zone and the local times of day at which one fetch (quotes and daily bars) runs,
+    each with the weekdays it runs on (Monday 0). `fetches=None` takes the example seed (EXAMPLE_FETCHES, labelled example)."""
     if not isinstance(provider, str) or not provider.strip():
         raise FuturesError("a provider name is required")
-    if isinstance(interval_s, bool) or not isinstance(interval_s, (int, float)) or interval_s < MIN_INTERVAL_S:
-        raise FuturesError(f"interval must be at least {MIN_INTERVAL_S} seconds (a polite rate for a free source)")
-    start, end = _hhmm(start, "start"), _hhmm(end, "end")
-    if start == end:
-        raise FuturesError("start and end must differ")
     _zone(tz)
-    if not days or not all(isinstance(d, int) and 0 <= d <= 6 for d in days):
-        raise FuturesError("days must name at least one weekday")
-    return {"provider": provider.strip(), "interval_s": float(interval_s), "start": start, "end": end, "tz": tz,
-            "days": sorted(set(days)), "bars_at": None if bars_at is None else _hhmm(bars_at, "bars-at")}
+    fetches = [dict(f) for f in (EXAMPLE_FETCHES if fetches is None else fetches)]
+    if not fetches or len(fetches) > MAX_FETCHES:
+        raise FuturesError(f"give between 1 and {MAX_FETCHES} fetch times")
+    clean = {}
+    for f in fetches:
+        at = _hhmm(f.get("at"), "fetch time")
+        days = f.get("days")
+        if not days or not all(isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6 for d in days):
+            raise FuturesError("each fetch time needs at least one weekday")
+        clean[at] = sorted(set(days))
+    return {"provider": provider.strip(), "tz": tz, "fetches": [{"at": a, "days": clean[a]} for a in sorted(clean)]}
 
 
 def set_schedule(store, sched: dict, *, actor, reason) -> dict:
@@ -335,18 +356,7 @@ def resolve(store, symbol: str, now: datetime) -> dict:
             "expiry": c["expiry"]}
 
 
-# ---- collecting: the overnight schedule ---------------------------------------------------------------------------------
-def in_window(now: datetime, sched: dict) -> bool:
-    """Is `now` inside the overnight window? The window starts on the weekdays in `days` at `start` (local) and ends at `end`
-    (the next morning when start is later than end). Holidays are not modelled."""
-    local = now.astimezone(_zone(sched["tz"]))
-    start, end = time.fromisoformat(sched["start"]), time.fromisoformat(sched["end"])
-    t, days = local.time(), set(sched["days"])
-    if start < end:
-        return start <= t < end and local.weekday() in days
-    return (t >= start and local.weekday() in days) or (t < end and (local - timedelta(days=1)).weekday() in days)
-
-
+# ---- collecting: the fetch schedule ---------------------------------------------------------------------------------
 def status(store, now: datetime) -> dict:
     """Why the schedule collects or not, and what: {"collecting", "not_collecting_because", "symbols", "quality"}. Needs no
     roll days (collection names raw contracts)."""
@@ -374,19 +384,23 @@ def status(store, now: datetime) -> dict:
             "quality": providers_mod.quality_of(adapter) if adapter else "n/a"}
 
 
+def due_times(now: datetime, sched: dict) -> list[str]:
+    """The fetch times of `sched` that have passed today (local date at its zone, on a day they run), earliest first."""
+    local = now.astimezone(_zone(sched["tz"]))
+    return [f["at"] for f in sched["fetches"] if local.weekday() in f["days"] and local.time() >= time.fromisoformat(f["at"])]
+
+
 def plan(store, now: datetime) -> dict | None:
-    """What the scheduler does now, or None when nothing is configured to collect. Quotes: `in_window` and every `interval_s`.
-    Bars: once per local date at `bars_at`."""
+    """What the scheduler does now, or None when nothing is configured to collect: the fetch times already passed today
+    (`due_times`), each run once per local date (the scheduler keeps that state)."""
     st = status(store, now)
     if not st["collecting"]:
         return None
     sched = schedule(store)
     local = now.astimezone(_zone(sched["tz"]))
     stored = {p["name"]: p for p in settings.stored_providers(store)}
-    return {"provider": sched["provider"], "adapter": st["adapter"], "symbols": st["symbols"], "interval_s": sched["interval_s"],
-            "in_window": in_window(now, sched), "bars_at": sched["bars_at"], "local_date": local.date().isoformat(),
-            "bars_due": (sched["bars_at"] is not None and local.weekday() in sched["days"]
-                         and local.time() >= time.fromisoformat(sched["bars_at"])),
+    return {"provider": sched["provider"], "adapter": st["adapter"], "symbols": st["symbols"],
+            "local_date": local.date().isoformat(), "due_times": due_times(now, sched),
             "backfill_days": int(stored[sched["provider"]]["backfill_days"]) if stored[sched["provider"]].get("backfill_days") else None}
 
 

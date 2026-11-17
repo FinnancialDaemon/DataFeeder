@@ -13,8 +13,8 @@ Pass-through (default: the program's own default, DATAFEEDER_HOME or ~/.datafeed
 
   --non-interactive            ask nothing; do only the steps given by the flags below
 Steps (each repeatable flag may be given several times):
-  --backend sqlite|postgres    choose the storage backend (SQLite is the default if you never choose; PostgreSQL
-                               needs ./install.sh --with-postgres). Done first, because the settings below are
+  --backend sqlite|postgres    choose the storage backend (PostgreSQL is the default if you never choose, and then needs a
+                               connection string; SQLite is the explicit opt-in). Done first, because the settings below are
                                stored in the active backend
   --pg-dsn-file PATH           postgres: file holding the connection string (one line; copied to <home>/secrets, mode
                                600; never printed). Without it the saved one is used, or the wizard asks (hidden input)
@@ -114,7 +114,7 @@ if [ "$NONINT" -eq 0 ]; then
   echo "DataFeeder setup. Every question may be left empty: an empty answer skips that step."
   echo "Nothing is chosen for you; shipped examples are shown only as examples."
   echo
-  ask "Storage backend: 'sqlite' (the default when you choose nothing) or 'postgres' (multi-user/scale; needs ./install.sh --with-postgres) (empty = skip):"
+  ask "Storage backend: 'postgres' (the default when you choose nothing; needs a connection string) or 'sqlite' (explicit opt-in) (empty = skip):"
   BACKEND="$(lower "$REPLY")"
   if [ "$BACKEND" = "postgres" ] || [ "$BACKEND" = "postgresql" ]; then
     BACKEND=postgres

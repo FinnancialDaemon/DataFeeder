@@ -44,14 +44,15 @@ def inst(temp_home):
 
 
 class Running:
-    def __init__(self, inst, fetcher):
+    def __init__(self, inst, fetcher, clock=None):
+        self.clock = clock
         self.stop, self.ready, self.lines, self.code = threading.Event(), threading.Event(), [], None
         self.port = free_port()
         self.thread = threading.Thread(target=self._run, args=(inst, fetcher))
 
     def _run(self, inst, fetcher):
         self.code = daemon.run(inst, self.lines.append, port=self.port, fetcher=fetcher, stop=self.stop,
-                               on_ready=lambda p: self.ready.set(), poll_s=0.05, handle_signals=False)
+                               on_ready=lambda p: self.ready.set(), poll_s=0.05, handle_signals=False, clock=self.clock)
 
     def __enter__(self):
         self.thread.start()
@@ -102,7 +103,10 @@ def test_nothing_is_fetched_until_the_user_enables_a_provider(inst):
 
 def test_an_enabled_provider_is_collected_without_restart_and_served(inst):
     fetcher = Fetcher()
-    with Running(inst, fetcher) as d:
+    from datafeeder.clock import FakeClock
+    from datetime import datetime, timezone
+    monday_10am_ny = FakeClock(datetime(2026, 11, 9, 15, 0, tzinfo=timezone.utc))     # the market clock gates quotes: be inside the session
+    with Running(inst, fetcher, monday_10am_ny) as d:
         other = MarketStore(inst.market_db, SystemClock())              # what the CLI does, from another connection
         other.set_setting(settings.PROVIDERS_KEY, [{"name": "cboe", "adapter": "cboe", "interval_s": 3600,
                                                     "backfill_days": None, "enabled": True}], actor="test", reason="t")
@@ -205,3 +209,21 @@ def test_start_and_stop_a_real_background_process(temp_home):
     with pytest.raises(urllib.error.URLError):
         urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/health", timeout=2)
     assert subprocess.run(base + ["stop"], env=env, capture_output=True, text=True, timeout=60).stdout.strip() == "datafeeder is not running"
+
+
+def test_daemon_start_prunes_the_old_futures_health_rows(inst):
+    store = MarketStore(inst.market_db, SystemClock())
+    now = SystemClock().now()
+    for s in ("futures:quotes", "futures:bars", "futures:fetch"):
+        store.record_source_health(s, True, "ok", now)
+    store.close()
+    stop = threading.Event()
+    ready = threading.Event()
+    t = threading.Thread(target=daemon.run, args=(inst,), kwargs={"port": free_port(), "stop": stop, "on_ready": lambda p: ready.set(),
+                                                                  "handle_signals": False, "out": lambda _t: None})
+    t.start()
+    assert ready.wait(10)
+    stop.set()
+    t.join(30)
+    store = MarketStore(inst.market_db, SystemClock())
+    assert [h["source"] for h in store.source_health()] == ["futures:fetch"]

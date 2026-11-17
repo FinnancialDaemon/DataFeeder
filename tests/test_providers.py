@@ -241,4 +241,4 @@ def test_yahoo_quote_and_input_checks():
 
 def test_yahoo_is_a_futures_adapter_and_roots_are_listed():
     assert YahooFrontProvider.futures is True
-    assert {"ES", "NQ", "YM", "RTY", "NIY", "NKD"} <= set(providers.YAHOO_ROOTS)
+    assert {"ES", "NQ", "YM", "NIY", "NKD"} <= set(providers.YAHOO_ROOTS)

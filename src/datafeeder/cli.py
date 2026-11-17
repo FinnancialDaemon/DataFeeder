@@ -12,6 +12,8 @@
             set ROOT [...]|rm ROOT|roll-days show|set N|schedule show|set ...|clear|resolve SYMBOL    (equity-index futures)
     levels list|examples|adopt NAME|add NAME --provider P --kind bars|quotes [--interval S] [--max-symbols N]|
            set NAME [--provider P] [--interval S|none] [--max-symbols N|none] [--timeframe T] [--description T]|rm NAME
+    market show|set [--tz Z] [--open HH:MM] [--close HH:MM] [--lead-minutes N] [--afterhours-interval S] [--afterhours-end HH:MM]
+    market holidays list|add DATE --kind closed|early [--close HH:MM] [--name T]|rm DATE|reset|examples   (the market clock)
     adjust-tolerance show|set FRACTION               (re-adjustment check, e.g. 0.005 = 0.5%)
     contact show|set EMAIL                           (sent in the User-Agent)
     collect once [SYMBOL...] [--level NAME]          (every enabled provider and level now; the daemon does this on a schedule)
@@ -21,11 +23,11 @@
     sink set --url URL --token-file PATH|off [--discard]|status|test   (generic event sink, default off; loopback http only)
     status
     tokens create NAME [--ttl 30d] [--file PATH]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
-    db status|use sqlite|postgres|test|prepare|migrate   storage backend (SQLite default, optional PostgreSQL)
+    db status|use sqlite|postgres|test|prepare|migrate   storage backend (PostgreSQL default, SQLite explicit opt-in)
     mcp                                              MCP tool server on stdio for agents (needs the [mcp] extra)
 
 Mechanism vs politics: which providers run, how often, how far back the first run reaches, which domains may be fetched
-and which symbols are collected are the user's choices, stored in `market.db` (settings). Nothing is enabled by default;
+and which symbols are collected are the user's choices, stored in the database (settings). Nothing is enabled by default;
 the shipped list (`providers.EXAMPLE_PROVIDERS`) is shown labelled "example, not a recommendation" and a provider becomes
 active only when the user enables it, with an interval the user gives (there is no default interval). All output goes
 through `out`.
@@ -40,7 +42,7 @@ import urllib.request
 from datetime import timedelta
 from pathlib import Path
 
-from datafeeder import config, daemon, dbcmd, dbconfig, futures, lists, settings, sink
+from datafeeder import config, daemon, dbcmd, dbconfig, futures, lists, market, settings, sink
 from datafeeder import providers as providers_mod
 from datafeeder.auth import AuthStore, parse_ttl
 from datafeeder.clock import SystemClock
@@ -80,6 +82,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _levels(args, store, out)
             if cmd == "futures":
                 return _futures(args, store, clock, out)
+            if cmd == "market":
+                return _market(args, store, clock, out)
             if cmd == "adjust-tolerance":
                 return _adjust_tolerance(args, store, out)
             if cmd == "contact":
@@ -431,6 +435,57 @@ def _levels(args, store, out):
     return 0
 
 
+# ---- the market clock (user politics, stored in settings) --------------------------------------------------------
+def _show_clock(store, clock, out):
+    c, src, ph = market.stored_clock(store), market.clock_sources(store), market.current_phase(store, clock.now())
+    mark = lambda k: "" if src[k] == "stored" else f"  ({market.EXAMPLE_LABEL})"
+    out(f"market zone {c.tz}{mark('tz')}: session {c.open}-{c.close}{mark('open') or mark('close')}")
+    out(f"  standard speed from {c.lead_minutes} min before the open{mark('lead_minutes')}")
+    out(f"  after the close: one run per {c.afterhours_interval_s}s{mark('afterhours_interval_s')} until {c.afterhours_end}{mark('afterhours_end')}, then paused")
+    out(f"now: {ph.name}" + (f"; next change to {ph.next_phase} at {ph.next_change.astimezone(ph.local_now.tzinfo).strftime('%Y-%m-%d %H:%M %Z')}"
+                              if ph.next_change else "") + f"  (local {ph.local_now.strftime('%Y-%m-%d %H:%M %Z')})")
+
+
+def _market(args, store, clock, out):
+    """The market clock: when quotes run at standard speed, hourly after the close, or not at all. Stored values are yours; the
+    shipped numbers are labelled examples that apply only until you store one."""
+    kw = {"actor": ACTOR}
+    try:
+        if args.market_cmd == "show":
+            _show_clock(store, clock, out)
+            return 0
+        if args.market_cmd == "set":
+            changes = {"tz": args.tz, "open": args.open, "close": args.close, "lead_minutes": args.lead_minutes,
+                       "afterhours_interval_s": args.afterhours_interval, "afterhours_end": args.afterhours_end}
+            if all(v is None for v in changes.values()):
+                out("error: nothing to change; give --tz, --open, --close, --lead-minutes, --afterhours-interval or --afterhours-end")
+                return 2
+            market.set_clock(store, changes, reason="market set " + " ".join(k for k, v in changes.items() if v is not None), **kw)
+            _show_clock(store, clock, out)
+            return 0
+        cmd = args.holidays_cmd
+        if cmd in ("list", "examples"):
+            items = market.stored_holidays(store) if cmd == "list" else list(market.EXAMPLE_HOLIDAYS)
+            label = f"stored list" if cmd == "list" and market.holidays_stored(store) else f"{market.EXAMPLE_LABEL}; check against the exchange"
+            out(f"holidays and early closes ({label}):" if cmd == "list" else f"shipped holidays ({market.EXAMPLE_LABEL}); the first add/rm copies them into your list")
+            for h in items:
+                out(f"  {h.day}  " + ("closed" if h.kind == "closed" else f"early close {h.close}") + (f"  {h.name}" if h.name else ""))
+            return 0
+        if cmd == "add":
+            h = market.add_holiday(store, args.date, args.kind, args.close, args.name or "", reason=f"market holidays add {args.date}", **kw)
+            out(f"{h.day}: " + ("closed" if h.kind == "closed" else f"early close at {h.close}"))
+        elif cmd == "rm":
+            market.remove_holiday(store, args.date, reason=f"market holidays rm {args.date}", **kw)
+            out(f"{args.date}: removed")
+        else:
+            market.reset_holidays(store, reason="market holidays reset", **kw)
+            out(f"stored holiday list dropped; the shipped examples apply again ({market.EXAMPLE_LABEL})")
+    except DataFeederError as e:
+        out(f"error: {e}")
+        return 2
+    return 0
+
+
 # ---- futures (user politics, stored in market.db settings) ------------------------------------------------------
 def _spec_from_args(args) -> dict:
     spec = {"root": args.root}
@@ -452,7 +507,7 @@ def _show_spec(s):
 
 
 def _futures(args, store, clock, out):
-    """Equity-index futures: instruments, the roll rule and the overnight schedule. Nothing is shipped enabled; no defaults."""
+    """Equity-index futures: instruments, the roll rule and the fetch schedule. Nothing is shipped enabled."""
     cmd, kw = args.futures_cmd, {"actor": ACTOR}
     now = clock.now()
     try:
@@ -500,8 +555,10 @@ def _futures(args, store, clock, out):
                 futures.clear_schedule(store, reason="futures schedule clear", **kw)
                 out("futures schedule cleared (nothing is collected for futures; stored data kept)")
                 return 0
-            sched = futures.make_schedule(args.provider, args.interval, args.start, args.end, args.tz,
-                                          futures.parse_days(args.days), args.bars_at)
+            sched = futures.make_schedule(args.provider, args.tz or futures.EXAMPLE_TZ,
+                                          futures.parse_fetches(args.at) if args.at else None)
+            if not args.at or not args.tz:
+                out(f"note: no --at / --tz given: the {EXAMPLE_LABEL} values were stored (editable by running this command again)")
             futures.set_schedule(store, sched, reason="futures schedule set", **kw)
             _show_schedule(sched, out)
             out("the provider must be enabled (providers enable NAME) and its host allowed (domains allow HOST)")
@@ -532,11 +589,11 @@ def _futures(args, store, clock, out):
 
 def _show_schedule(s, out):
     if not s:
-        out("schedule: not set (futures schedule set ...); nothing is collected")
+        out("schedule: not set (futures schedule set --provider NAME); nothing is collected")
         return
-    days = ",".join(futures.DAYS[d] for d in s["days"])
-    out(f"schedule: provider {s['provider']}, quotes every {int(s['interval_s'])}s from {s['start']} to {s['end']} {s['tz']} "
-        f"(windows start on {days}); daily bars " + (f"at {s['bars_at']}" if s.get("bars_at") else "not scheduled"))
+    fetches = "; ".join(f"{f['at']} on {','.join(futures.DAYS[d] for d in f['days'])}" for f in s["fetches"])
+    out(f"schedule: provider {s['provider']}, quotes and daily bars fetched at {fetches} ({s['tz']})"
+        + ("  [saved in the old window format: now reads as the example times; set it again]" if s.get("migrated") else ""))
 
 
 # ---- collect, read, status ---------------------------------------------------------------------------------------
@@ -568,6 +625,10 @@ def _collect(args, store, clock, fetcher, out):
                         lambda: lists.runnable_levels(store), lambda now: futures.plan(store, now)).collect_once(symbols, args.level)
     if args.level and not reports:
         out(f"level {args.level!r} does not collect now: " + "; ".join(lists.level_view(store, lists.get_level(store, args.level))["not_collecting_because"]))
+        return 2
+    if not reports:
+        out("nothing to collect: no enabled provider has a watchlist interval (providers enable NAME --interval SECONDS), "
+            "no level collects now and no futures schedule is set; or pass SYMBOL... to collect them now")
         return 2
     failed = 0
     for name, rep in reports.items():
@@ -630,9 +691,13 @@ def _status(instance, store, clock, out):
     enabled = sorted(p["name"] for p in providers if p.get("enabled"))
     watched = settings.stored_watch(store)
     summary = store.summary()
-    out(f"market.db: {sum(r['bars'] for r in summary)} daily bars in {len(summary)} symbols; "
+    label = "sqlite (market.db)" if store.kind == "sqlite" else "postgres" + (" + timescaledb" if getattr(store.db, "timescale_installed", lambda: False)() else "")
+    out(f"{label}: {sum(r['bars'] for r in summary)} daily bars in {len(summary)} symbols; "
         f"enabled providers: {', '.join(enabled) or 'none'}; watched: {len(watched)}; "
         f"lists: {len(lists.list_lists(store)) - bool(watched)}; levels: {len(lists.list_levels(store))}")
+    ph = market.current_phase(store, clock.now())
+    out(f"market: {ph.name}" + (f", next change to {ph.next_phase} at {ph.next_change.astimezone(ph.local_now.tzinfo).strftime('%a %H:%M %Z')}" if ph.next_change else "")
+        + (" (quotes of levels and the watchlist run only in standard and afterhours; futures follow their own schedule)" if ph.name == market.PAUSED else ""))
     specs = futures.instruments(store)
     if specs or futures.schedule(store):
         st = futures.status(store, clock.now())
@@ -848,7 +913,27 @@ def build_parser():
     lset.add_argument("--max-symbols", dest="max_symbols")
     lset.add_argument("--description")
     lv.add_parser("rm", help="remove an unused level").add_argument("name")
-    fu = fs.add_parser("futures", help="equity-index futures: instruments, roll rule, overnight schedule (none by default)")
+    mk = fs.add_parser("market", help="the market clock: session, lead, after-hours cadence, holidays (example seeds until you set them)")
+    mks = mk.add_subparsers(dest="market_cmd", required=True)
+    mks.add_parser("show", help="the clock, where each value comes from, and the phase now")
+    mset = mks.add_parser("set", help="store any of these (validated)")
+    mset.add_argument("--tz", help="IANA time zone of the session")
+    mset.add_argument("--open", help="session open, local HH:MM")
+    mset.add_argument("--close", help="session close, local HH:MM")
+    mset.add_argument("--lead-minutes", dest="lead_minutes", type=int, help="minutes before the open at which standard speed resumes")
+    mset.add_argument("--afterhours-interval", dest="afterhours_interval", type=int, help="seconds between runs after the close")
+    mset.add_argument("--afterhours-end", dest="afterhours_end", help="local HH:MM after which nothing runs until the next lead")
+    mh = mks.add_parser("holidays", help="full holidays and early closes").add_subparsers(dest="holidays_cmd", required=True)
+    mh.add_parser("list", help="the list in force")
+    mh.add_parser("examples", help="the shipped list")
+    mha = mh.add_parser("add", help="add or replace a date (the first change copies the shipped examples into your list)")
+    mha.add_argument("date", help="YYYY-MM-DD")
+    mha.add_argument("--kind", required=True, choices=["closed", "early"])
+    mha.add_argument("--close", help="early close time HH:MM (for --kind early)")
+    mha.add_argument("--name")
+    mh.add_parser("rm", help="remove a date").add_argument("date")
+    mh.add_parser("reset", help="drop your list; the shipped examples apply again")
+    fu = fs.add_parser("futures", help="equity-index futures: instruments, roll rule, fetch schedule (nothing collected until you set one)")
     fus = fu.add_subparsers(dest="futures_cmd", required=True)
     fus.add_parser("list", help="instruments, collected contracts, roll days, schedule")
     fus.add_parser("examples", help=f"shipped instruments ({EXAMPLE_LABEL})")
@@ -868,17 +953,13 @@ def build_parser():
     rd = fus.add_parser("roll-days", help="front rolls to the next contract this many days before expiry (no default)").add_subparsers(dest="roll_cmd", required=True)
     rd.add_parser("show")
     rd.add_parser("set").add_argument("days", type=int)
-    sc = fus.add_parser("schedule", help="the overnight quote window and the daily-settlement fetch (no default)").add_subparsers(dest="schedule_cmd", required=True)
+    sc = fus.add_parser("schedule", help="when futures are fetched: a few local times per day, no overnight polling").add_subparsers(dest="schedule_cmd", required=True)
     sc.add_parser("show")
     sc.add_parser("clear", help="stop collecting futures")
-    ss_ = sc.add_parser("set", help="every flag but --bars-at is required")
+    ss_ = sc.add_parser("set", help="provider required; times default to the example seed (18:15 Sun-Thu and 08:00 Mon-Fri, New York)")
     ss_.add_argument("--provider", required=True, help="a stored, enabled provider whose adapter serves futures")
-    ss_.add_argument("--interval", type=float, required=True, help=f"seconds between quote fetches inside the window (at least {futures.MIN_INTERVAL_S})")
-    ss_.add_argument("--start", required=True, help="window start, local HH:MM")
-    ss_.add_argument("--end", required=True, help="window end, local HH:MM (earlier than start = overnight)")
-    ss_.add_argument("--tz", required=True, help="IANA time zone of start/end/bars-at")
-    ss_.add_argument("--days", required=True, help="weekdays on which a window STARTS, for example sun,mon,tue,wed,thu")
-    ss_.add_argument("--bars-at", dest="bars_at", help="local HH:MM of the once-a-day daily-settlement bars fetch, on the --days only (omit: none)")
+    ss_.add_argument("--at", action="append", help="a fetch time HH:MM local to --tz, optionally with weekdays: 18:15=sun,mon,tue,wed,thu (repeat the flag; bare HH:MM = every day)")
+    ss_.add_argument("--tz", help=f"IANA time zone of the --at times (default {futures.EXAMPLE_TZ}, {EXAMPLE_LABEL})")
     sk = fs.add_parser("sink", help="generic event sink: post facts to one loopback URL (default off)")
     sks = sk.add_subparsers(dest="sink_cmd", required=True)
     ssk = sks.add_parser("set", help="turn the sink on (loopback http URL and a mode-600 token file)")
@@ -892,7 +973,7 @@ def build_parser():
     m = fs.add_parser("mcp", help="MCP tool server on stdio for agents (read-only, needs the [mcp] extra)")
     m.add_argument("--token-file", default=None, help="file holding one API token (default: <home>/secrets/mcp.token)")
     m.add_argument("--api-url", default=None, help="REST base URL (default: http://127.0.0.1:<instance port>)")
-    db = fs.add_parser("db", help="storage backend: SQLite (default) or PostgreSQL; status, switch, copy").add_subparsers(dest="db_cmd", required=True)
+    db = fs.add_parser("db", help="storage backend: PostgreSQL (default) or SQLite; status, switch, copy").add_subparsers(dest="db_cmd", required=True)
     db.add_parser("status", help="the active backend and where the choice comes from (never the password)")
     du = db.add_parser("use", help="switch backend; takes effect on the next daemon/API/MCP start")
     du.add_argument("backend", choices=list(dbconfig.KINDS))
@@ -928,7 +1009,24 @@ def build_parser():
     return p
 
 
-def main(argv=None, out=lambda text="": print(text, flush=True), *, clock=None, fetcher=None) -> int:
+def _print(text=""):
+    print(text, flush=True)
+
+
+def main(argv=None, out=_print, *, clock=None, fetcher=None) -> int:
+    """Entry point. A reader that closes the pipe early (`datafeeder bars X | head`) is not an error: no traceback, exit 0."""
+    try:
+        return _main(argv, out, clock=clock, fetcher=fetcher)
+    except BrokenPipeError:
+        if out is _print:       # the real stdout: Python would otherwise raise again while flushing it at exit
+            try:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            except (OSError, ValueError, AttributeError):
+                pass
+        return 0
+
+
+def _main(argv, out, *, clock=None, fetcher=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

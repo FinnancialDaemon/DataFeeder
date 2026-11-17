@@ -373,6 +373,12 @@ class MarketStore:
                 "last_ok_at=excluded.last_ok_at, consecutive_failures=excluded.consecutive_failures",
                 (source, 1 if ok else 0, detail, stamp, last_ok, fails))
 
+    def prune_health(self, sources) -> int:
+        """Delete health rows nothing writes any more (the old futures:quotes / futures:bars). Returns the rows removed."""
+        with self._lock, self.db:
+            return self.db.execute("DELETE FROM source_health WHERE source IN (%s)" % ",".join("?" * len(sources)),
+                                   tuple(sources)).rowcount
+
     def source_health(self) -> list[dict]:
         with self._lock:
             return [{"source": r["source"], "ok": bool(r["ok"]), "detail": r["detail"], "at": r["at"],

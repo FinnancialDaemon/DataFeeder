@@ -137,6 +137,13 @@ def test_collect_once_bars_symbols_quote_and_status(inst):
     assert "no contact set" in status and "daemon: not running" in status
 
 
+def test_collect_once_says_so_when_nothing_is_collectable(inst):
+    cli(inst, "providers", "enable", "cboe")                                         # no interval: levels only, not the watchlist
+    cli(inst, "watch", "add", "AAA")
+    code, text = cli(inst, "collect", "once", fetcher=FakeFetcher())
+    assert code == 2 and "nothing to collect" in text and "--interval" in text
+
+
 def test_collect_once_with_explicit_symbols_ignores_the_watchlist(inst):
     cli(inst, "providers", "enable", "cboe", "--interval", "60")
     f = FakeFetcher()
@@ -229,3 +236,23 @@ def test_adjust_tolerance_show_set(inst):
     assert cli(inst, "adjust-tolerance", "set", "0.01")[0] == 0
     out = cli(inst, "adjust-tolerance", "show")[1]
     assert "0.01" in out and "example" not in out
+
+
+# ---- a reader that closes the pipe early (`datafeeder ... | head`) -------------------------------------------------------
+def test_a_broken_pipe_is_quiet_and_not_an_error(tmp_path):
+    def closed(text=""):
+        raise BrokenPipeError(32, "Broken pipe")
+    assert df_cli.main(["--home", str(tmp_path), "market", "holidays", "examples"], out=closed) == 0
+
+
+def test_a_real_pipe_closed_by_head_prints_no_traceback(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    src = Path(df_cli.__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(src), "DATAFEEDER_DB_URL": "sqlite"}
+    # head -1 exits after one line while the producer still has many to write (the examples list is long)
+    r = subprocess.run(f"{sys.executable} -m datafeeder --home {tmp_path} market holidays examples | head -1",
+                       shell=True, env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.count("\n") == 1 and "Traceback" not in r.stderr and "BrokenPipe" not in r.stderr, r.stderr

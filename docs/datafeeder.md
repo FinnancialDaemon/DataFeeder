@@ -1,7 +1,7 @@
 # datafeeder: price collection, store and read-only API (design note)
 
 Contract for other components (routes, fields, auth, errors): **`docs/datafeeder_api.md`**. MCP: `docs/mcp.md`.
-Status (2026-11-08): built, 400+ offline tests (shared suites run on SQLite and PostgreSQL), futures added (one unofficial front-only adapter, `yahoo`, off by default),  checked once against the real Cboe endpoint (section "Real-endpoint check").
+Status (2026-11-16): PostgreSQL is now the default backend (SQLite opt-in); market clock and twice-a-night futures fetches added. Built 2026-11-08: 400+ offline tests (shared suites run on SQLite and PostgreSQL), futures added (one unofficial front-only adapter, `yahoo`, off by default),  checked once against the real Cboe endpoint (section "Real-endpoint check").
 
 ## Scope (decision 2026-11-04)
 datafeeder **only gets market prices**: it fetches daily bars and quote snapshots from the providers the user enables,
@@ -34,7 +34,7 @@ the scheduler, the API, the tokens and the MCP server are new (modelled on NewsF
   recommendation" and adopted only by `providers enable`.
 
 ## Storage: `market.db` (SQLite, WAL), own file
-(SQLite is the default backend; PostgreSQL is optional, see the next section but one.)
+(Since 2026-11-16 PostgreSQL is the default backend and SQLite the explicit opt-in; this section describes the SQLite layout, which the Postgres store mirrors; see the next section but one.)
 - `bars (symbol, timeframe, ts, open, high, low, close, volume)` primary key `(symbol, timeframe, ts)`: **the exact layout of
   the old series store**, so an existing `series/market.db` opens as is (a test opens one with a `news` table and leaves it
   alone). `ts` of a daily bar is the ISO date as the provider gave it. Writes are `INSERT OR REPLACE`, so the same fetch can
@@ -66,14 +66,13 @@ the scheduler, the API, the tokens and the MCP server are new (modelled on NewsF
 - `settings`, `settings_history`: the user's choices and a row for every change (actor `user:cli`, reason).
 - Plain SQLite: any tool can read it (a test reads it with a bare `sqlite3` connection). No live mount on a cloud drive.
 
-## Optional PostgreSQL backend (decision 2026-11-08; `dbconfig.py`, `pgdb.py`, `pgstore.py`, `migrate.py`, `dbcmd.py`)
-- **One backend per instance, never both.** SQLite is the default and needs nothing. PostgreSQL (optionally with TimescaleDB)
-  is for several users or scale. Two implementations of the same store interface (`MarketStore` for SQLite,
+## PostgreSQL backend, the default (built 2026-11-08, made the default 2026-11-16; `dbconfig.py`, `pgdb.py`, `pgstore.py`, `migrate.py`, `dbcmd.py`)
+- **One backend per instance, never both.** PostgreSQL (with TimescaleDB where the server has it) is the default and needs a connection string; SQLite is an explicit opt-in (`db use sqlite`) and what the fast unit tests run on. A new instance (no `backend.json`, no `market.db`) without a DSN fails with a message that says how to set one, never a silent SQLite; an existing instance that has a `market.db` and no recorded choice keeps running on SQLite (shown as such in `db status`) until `db migrate --from sqlite --to postgres`. Two implementations of the same store interface (`MarketStore` for SQLite,
   `PostgresMarketStore`); no ORM. The code above the store (collector, lists, API, auth) is backend-blind: `pgdb.PgDb` gives
   psycopg the small surface the SQLite code uses (`?` placeholders, rows by name, `with db:` as one transaction).
 - **Extra, not core:** `psycopg[binary]` 3 and `psycopg-pool`, pinned in `pyproject.toml` (`[postgres]`) and
-  `requirements-postgres.lock`; `./install.sh --with-postgres`. The core and its tests import neither (a test enforces it).
-- **Choosing:** `datafeeder db use sqlite|postgres` writes `<instance>/backend.json` (outside any database). The environment
+  `requirements-postgres.lock`; `./install.sh` installs them by default (`--no-postgres` skips them; `--with-postgres` is accepted and ignored). The SQLite path and the unit tests import neither (a test enforces it).
+- **Choosing:** `datafeeder db use sqlite|postgres` writes `<instance>/backend.json` (outside any database); with no file the default applies (see above). The environment
   variable `DATAFEEDER_DB_URL` overrides it (`postgresql://...` or `sqlite`), for tests and containers. It takes effect at the next
   daemon/API/MCP start (the daemon says so when it is running). `datafeeder db status` shows the backend, its source, host,
   port, database, user and schema, server version, TimescaleDB state and row counts; never the password.
@@ -122,7 +121,7 @@ putting it in `ADAPTERS`; nothing else changes. `cboe` (stocks) and `yahoo` (fut
 - **yahoo** (`YahooFrontProvider`, futures only, quality `unofficial`): Yahoo's undocumented chart endpoint on `query1.finance.yahoo.com`; no new dependency (no yfinance library).
   Serves the **front contract only**. Added by the user's explicit decision 2026-11-09, with this caveat: Yahoo's terms (legal.yahoo.com) forbid automated access or collection without permission, so it is for personal
   research at the user's own risk and can break without notice. Nothing is enabled by default; it is a shipped example, "example, not a recommendation". Allow `query1.finance.yahoo.com` to use it.
-  Roots verified live 2026-11-08: ES NQ YM RTY NIY NKD MES MNQ M2K MYM (US CME/CBOT, plus Nikkei 225 via CME NIY/NKD). EMD and IPC return only 1 daily bar (not supported). No Korea/KOSPI, Europe, Hong Kong,
+  Roots verified live 2026-11-08: ES NQ YM NIY NKD MES MNQ MYM (US CME/CBOT, plus Nikkei 225 via CME NIY/NKD). EMD and IPC return only 1 daily bar (not supported). No Korea/KOSPI, Europe, Hong Kong,
   India, Australia, Taiwan, Canada or Brazil index futures exist on Yahoo (about 60 tickers probed, all 404); spot indexes such as ^KS11 and ^N225 exist but are not futures and are not served.
   Yahoo names the front month only in `meta.shortName` ("Dec 26" / "Dec-2026"); its roll is silent. The adapter raises FeedError "front contract mismatch" unless the requested contract equals Yahoo's front, and also when the name has no month.
   So use `contracts = 1`, and set roll days to match Yahoo's roll, or the front contract fails loudly each cycle (it never mislabels). Bars use `range=5d` only, because Yahoo's history is a continuous series stitched across contracts:
@@ -149,6 +148,14 @@ URL but never the query string. The symbol check (`^[A-Z][A-Z0-9.-]{0,9}$`) runs
   a CLI change applies without a restart. A provider runs when due (`interval_s`, plus up to 10% jitter). If **every** symbol
   failed, the next run backs off exponentially (x2 per consecutive total failure, capped at 24 h); a partial failure keeps
   the schedule. The result is written to `source_health`. An empty watchlist is a successful no-op that says so.
+
+## Market clock (decision 2026-11-16; `market.py`, `datafeeder market ...`)
+- **Phases** (a pure function `phase_at(now, clock, holidays)`, zone via `zoneinfo`, so DST is followed; an operator in Mexico City, UTC-6 all year, never has fixed local hours): `standard` from (open - lead) until close, the level's own interval applies;
+  `afterhours` from close until the after-hours end, one run per after-hours interval (after-day prices); `paused` otherwise (overnight, weekends, full holidays), nothing runs and nothing is marked FAILING. Early-close days use their own close.
+- **Stored settings (user state, `settings` table; the numbers are labelled "example, not a recommendation" seeds used only until stored):** `market.tz` (America/New_York), `market.open` (09:30), `market.close` (16:00), `market.lead_minutes` (60, so standard speed resumes 08:30 New York), `market.afterhours_interval_s` (3600), `market.afterhours_end` (20:00), and `market.holidays` (a list of `{day, kind closed|early, close, name}`; until stored, the shipped NYSE 2026-2027 example list applies, and the first `holidays add|rm` copies it into the stored list; `holidays reset` drops it). A setting is a JSON row, so it works on both backends with history; a holiday list as a setting rather than a table was chosen to avoid a schema change.
+- **What follows it:** quote levels (`kind quotes`) and the legacy watchlist providers (which fetch bars and a quote together). Bars levels and futures keep their own schedules. On a phase change the gated sources become due at once (the first run at the lead time, the first after-hours run right after the close). `collect once` ignores the phase. A broken market setting fails open (collection continues) and shows as a failing `market:clock` health row.
+- **CLI:** `market show`, `market set [--tz] [--open] [--close] [--lead-minutes] [--afterhours-interval] [--afterhours-end]`, `market holidays list|examples|add DATE --kind closed|early [--close HH:MM] [--name T]|rm DATE|reset`. `status` shows the current phase and the next change.
+- **Example holiday list** (NYSE, checked by tests against the observed-date rules and the Easter computation, not against nyse.com; verify before relying on it): closed 2026-01-01, 01-19, 02-16, 04-03, 05-25, 06-19, 07-03, 09-07, 11-26, 12-25 and 2027-01-01, 01-18, 02-15, 03-26, 05-31, 06-18, 07-05, 09-06, 11-25, 12-24; 13:00 early closes 2026-11-27, 2026-12-24, 2027-11-26.
 
 ## Ticker lists and levels (decision 2026-11-05; `lists.py`)
 - **Lists** are named sets of symbols (`favorites`, `portfolios`, `semis`, ...); one symbol can be in several. **Levels** are data
@@ -178,18 +185,17 @@ URL but never the query string. The symbol check (`^[A-Z][A-Z0-9.-]{0,9}$`) runs
   so there is a single source of truth and nothing is fetched twice by accident.
 
 ## Equity-index futures (decision 2026-11-08; `futures.py`)
-Purpose: the overnight moves of ES and NQ (YM, RTY addable) hint at the next US stock open. datafeeder only stores the raw numbers; the analyst computes any change.
+Purpose: the overnight moves of ES and NQ (YM addable) hint at the next US stock open. datafeeder only stores the raw numbers; the analyst computes any change.
 - **Symbols.** `ES:FUT:2026-12` is a raw contract; `ES:FUT:front` is an alias resolved ON READ and never stored or collected. Stock symbols and `check_symbol` are unchanged;
   futures symbols cannot go in `watch` or `lists` (the collector accepts a contract, refuses the alias). The alias is the current front contract's own bars, not a continuous or back-adjusted series.
 - **Storage.** Raw contracts in the existing `bars` and `quotes` tables (symbol is plain text): no schema change, so both backends and `db migrate` work as is. Instruments, roll days and the schedule
   are settings (`futures.instruments`, `futures.roll_days`, `futures.schedule`; every change a `settings_history` row), CLI only (`datafeeder futures ...`), read-only through `GET /v1/futures` and the
   `list_futures` tool.
 - **Specs are data.** Root, month cycle, multiplier, expiry rule (`third_friday`, `second_friday`, the mechanism list `EXPIRY_RULES`), how many upcoming contracts to collect, time zone (decides "today" for expiry and roll) and a
-  session text. `futures examples` ships ES, NQ, YM, RTY, MES, MNQ, M2K, MYM (`third_friday`) and NIY, NKD (`second_friday`; multipliers 500 yen / 5 USD, from memory) on the quarterly Mar/Jun/Sep/Dec cycle, "example, not a recommendation"; check all against CME. Any root can be added.
+  session text. `futures examples` ships ES, NQ, YM, MES, MNQ, MYM (`third_friday`) and NIY, NKD (`second_friday`; multipliers 500 yen / 5 USD, from memory) on the quarterly Mar/Jun/Sep/Dec cycle, "example, not a recommendation"; check all against CME. Any root can be added.
 - **Roll rule.** The next contract is front once `today >= expiry - roll_days`. `roll_days` is a CLI setting with no default; unset gives 409 `front_unresolved` with a message telling the person what to run.
-- **Schedule (no default).** Quotes every `interval_s` inside an overnight window (`start` later than `end`, e.g. 18:00 to 09:30 in a stated zone, on the weekdays where a window starts); daily bars once per local date from `bars_at`
-  (retried with backoff until one run works). The provider's own quote time is the key, so a repeated stale quote does not add rows. `collect once` ignores the window. Health rows: `futures:quotes`, `futures:bars`.
-  Contracts collected: the next `contracts` of each instrument whose expiry is today or later.
+- **Schedule (changed 2026-11-16: no overnight polling).** `futures schedule set --provider NAME [--tz ZONE] [--at HH:MM[=days]]...`: one fetch (quotes and daily bars together) at each local time, once per local date on that time's weekdays, in the stated IANA zone (DST-aware). With no `--at` and no `--tz` the labelled example seed is stored: 18:15 Sun-Thu (after the Globex evening open) and 08:00 Mon-Fri (pre-open), America/New_York; both are editable by running the command again. A slot whose time has passed runs once even late (daemon restart); a failed run retries after 5 minutes, at most 3 tries per slot. `collect once` ignores the times. Health row: `futures:fetch`. A schedule saved in the old window format (`interval_s`, `start`, `end`, `bars_at`) reads as the example times (`migrated: true`) until set again; the old `futures:quotes` / `futures:bars` health rows are no longer written and the daemon deletes them on start. Contracts collected: the next `contracts` of each instrument whose expiry is today or later.
+- **RTY and M2K are not supported** (removed 2026-11-16): the Yahoo adapter cannot name its front month. It is out of the shipped examples and the adapter's roots. An install that adopted it removes it with `datafeeder futures rm RTY` or `datafeeder futures rm M2K` (stored bars and quotes are kept).
 - **Provider and quality.** Adapters that set `futures = True` can serve contracts (`ES:FUT:2026-12` is translated by the adapter; `futures.month_code` helps). Quality is stated honestly: `unofficial` (new value: free
   source with no licence or guarantee) or `delayed`; never real time or execution grade. A mixed answer reports the worst; futures bars take the quality of the provider in `bars_log`.
 - **Provider investigation (2026-11-08, gentle one-off checks with curl; nothing enabled).**
@@ -244,8 +250,7 @@ Finding: `cdn.cboe.com` now redirects (307) to `cdn-api.cboe.com` (see Providers
   a user setting, not a constant.
 - No TLS option for the daemon; no pagination (a single-symbol request with no `limit` returns every stored bar; use `limit`,
   `start` or `end`; batch is capped at 200,000 rows per answer).
-- Trading hours and holidays are not modelled: the scheduler collects at its interval regardless; the provider simply returns
-  no new day.
+- Trading hours and holidays are modelled by the market clock (next section) for quotes only; bars levels and futures do not follow it.
 - `quality` of bars is inferred from the providers that have run (bars carry no per-row source); with several providers
   of different quality mixed in one store this will need a `source` column (a later, additive schema change).
 - The first run of a very large watchlist is sequential and unpaced (`HttpFetcher(min_interval=...)` exists but no setting
@@ -254,8 +259,7 @@ Finding: `cdn.cboe.com` now redirects (307) to `cdn-api.cboe.com` (see Providers
 ### Futures: review notes (2026-11-08)
 - Collected contracts are the next `contracts` ones plus every contract up to today's front one (when roll days are set), so `front` always reads a collected contract.
 - Futures bar `quality` is the worst quality among the providers that logged the bars returned (point-in-time log), not the newest bar's.
-- Daily bars are marked done for the local date once at least one contract succeeded; a contract that fails is reported in health, not retried all day.
-- `futures schedule set --interval` has a minimum of 60 seconds. Daily bars are fetched only on the `--days` (the weekdays a window starts), not on every calendar day.
+- A futures slot is done for the local date once at least one contract succeeded (or after 3 tries); a contract that fails is reported in health, not retried all day.
 - Futures `quality` is capped at `delayed`: a provider that declares `realtime` is reported as `delayed` for futures (never real time, never execution grade); unknown or `n/a` counts as `unofficial`.
 
 ### Hardening ported from NewsFeeder (2026-11-08)

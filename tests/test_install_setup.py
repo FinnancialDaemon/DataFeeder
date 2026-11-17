@@ -93,7 +93,7 @@ def test_install_steps_and_mcp_flags(root, env, stub):
     r = sh(["install.sh", "--python", stub], root, env)
     assert r.returncode == 0, r.stderr
     out = r.stdout
-    assert "requirements-mcp.lock" in out and ".[mcp]" in out and "./setup.sh" in out
+    assert "requirements-mcp.lock" in out and ".[mcp,postgres]" in out and "./setup.sh" in out
     assert out.index("requirements.lock") < out.index("requirements-mcp.lock") < out.index("pip check") or "check" in out
     assert "sudo" not in out and (root / ".venv/bin/python").exists()
     assert not Path(env["HOME"], ".datafeeder").exists()           # the data home is never created
@@ -101,7 +101,7 @@ def test_install_steps_and_mcp_flags(root, env, stub):
     shutil.rmtree(root / ".venv")
     r = sh(["install.sh", "--python", stub, "--no-mcp", "--with-tests"], root, env)
     assert r.returncode == 0
-    assert "requirements-mcp.lock" not in r.stdout.split("Left alone")[0] and ".[test]" in r.stdout
+    assert "requirements-mcp.lock" not in r.stdout.split("Left alone")[0] and ".[postgres,test]" in r.stdout
     assert "MCP packages (--no-mcp)" in r.stdout
 
 
@@ -131,7 +131,7 @@ def ready(root):
 
 @pytest.fixture
 def senv(env, tmp_path):
-    return {**env, "PYTHONPATH": str(REPO / "src")}
+    return {**env, "PYTHONPATH": str(REPO / "src"), "DATAFEEDER_DB_URL": "sqlite"}     # the flows below run on SQLite; PostgreSQL is the default
 
 
 def cli(ready, senv, home, *args):
@@ -254,15 +254,18 @@ def test_setup_interactive_invalid_answer_rejected(ready, senv, tmp_path):
 
 
 # ---- the optional PostgreSQL backend -----------------------------------------------------------------------------
-def test_install_postgres_extra_is_opt_in(root, env, stub):
+def test_install_postgres_extra_is_installed_by_default_and_can_be_skipped(root, env, stub):
     r = sh(["install.sh", "--python", stub], root, env)
-    assert r.returncode == 0 and "requirements-postgres.lock" not in r.stdout.split("Left alone")[0]
-    assert "--with-postgres" in r.stdout.split("Left alone")[1]
-    shutil.rmtree(root / ".venv")
-    r = sh(["install.sh", "--python", stub, "--with-postgres"], root, env)
-    assert r.returncode == 0 and "requirements-postgres.lock" in r.stdout and ".[mcp,postgres]" in r.stdout
-    assert "sudo" not in r.stdout and "--with-postgres" in sh(["install.sh", "-h"], root, env).stdout
+    assert r.returncode == 0 and "requirements-postgres.lock" in r.stdout.split("Left alone")[0] and ".[mcp,postgres]" in r.stdout
     assert any("requirements-postgres.lock" in line for line in log(env))
+    shutil.rmtree(root / ".venv")
+    r = sh(["install.sh", "--python", stub, "--no-postgres"], root, env)
+    assert r.returncode == 0 and "requirements-postgres.lock" not in r.stdout.split("Left alone")[0]
+    assert "--no-postgres" in r.stdout.split("Left alone")[1] and ".[mcp]" in r.stdout
+    shutil.rmtree(root / ".venv")
+    r = sh(["install.sh", "--python", stub, "--with-postgres"], root, env)          # still accepted (a no-op)
+    assert r.returncode == 0 and ".[mcp,postgres]" in r.stdout and "sudo" not in r.stdout
+    assert "--no-postgres" in sh(["install.sh", "-h"], root, env).stdout
     assert not Path(env["HOME"], ".datafeeder").exists()
 
 
@@ -275,7 +278,8 @@ def test_setup_help_lists_the_backend_options(ready, senv):
 def test_setup_backend_sqlite_is_explicit_and_default_changes_nothing(ready, senv, tmp_path):
     home = tmp_path / "h"
     assert cli(ready, senv, home, "--non-interactive").returncode == 0
-    assert not (home / "instances" / "default" / "backend.json").exists()          # not choosing = default, nothing written
+    assert not (home / "instances" / "default" / "backend.json").exists()          # not choosing writes nothing
+    senv = {k: v for k, v in senv.items() if k != "DATAFEEDER_DB_URL"}               # the real resolution, no forced SQLite
     r = cli(ready, senv, home, "--non-interactive", "--backend", "sqlite")
     assert r.returncode == 0 and "backend: sqlite (from backend.json)" in r.stdout
     assert cli(ready, senv, home, "--non-interactive", "--backend", "sqlite").returncode == 0     # re-runnable
@@ -335,19 +339,20 @@ def test_setup_postgres_full_flow(ready, senv, tmp_path, pg_dsn):
     f = tmp_path / "pg.dsn"
     f.write_text(pg_dsn + "\n")
     base = ("--non-interactive", "--instance", inst, "--backend", "postgres", "--pg-dsn-file", f)
+    penv = {k: v for k, v in senv.items() if k != "DATAFEEDER_DB_URL"}   # after the switch the real resolution applies, no forced SQLite
     try:
         # data first in SQLite, then switch and copy it
         assert cli(ready, senv, home, "--non-interactive", "--instance", inst, "--watch", "NVDA").returncode == 0
-        r = cli(ready, senv, home, *base, "--db-migrate")
+        r = cli(ready, penv, home, *base, "--db-migrate")
         assert r.returncode == 0, r.stdout + r.stderr
         assert "backend: postgres (from backend.json)" in r.stdout and "settings:" in r.stdout and "count verified" in r.stdout
         assert stat.S_IMODE((home / "secrets" / f"postgres-{inst}.dsn").stat().st_mode) == 0o600
         out = subprocess.run([str(ready / ".venv/bin/datafeeder"), "--home", str(home), "--instance", inst, "watch", "list"],
-                             env={"PATH": "/usr/bin:/bin", **senv}, capture_output=True, text=True).stdout
+                             env={"PATH": "/usr/bin:/bin", **penv}, capture_output=True, text=True).stdout
         assert out.split() == ["NVDA"]                                              # now read from PostgreSQL
-        r = cli(ready, senv, home, *base)                                           # re-running is fine
+        r = cli(ready, penv, home, *base)                                           # re-running is fine
         assert r.returncode == 0
-        assert cli(ready, senv, home, "--non-interactive", "--instance", inst, "--backend", "sqlite").returncode == 0
+        assert cli(ready, penv, home, "--non-interactive", "--instance", inst, "--backend", "sqlite").returncode == 0
     finally:
         with psycopg.connect(pg_dsn, autocommit=True) as c:
             c.execute(f"DROP SCHEMA IF EXISTS datafeeder_{inst} CASCADE")

@@ -176,7 +176,7 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
 
     @server.tool()
     def get_quote(symbol: str) -> str:
-        """The last stored quote snapshot of one symbol (stock, ES:FUT:2026-12 or ES:FUT:front; overnight futures quotes are
+        """The last stored quote snapshot of one symbol (stock, ES:FUT:2026-12 or ES:FUT:front; futures quotes are
         stored in `quotes` with `unofficial` or `delayed` quality): ts, source, price, bid, ask, volume, prev_close. Delayed data
         is labelled in `quality`. A symbol with no quote is an error (not found). Returns JSON text."""
         return go("get_quote", symbol=symbol)
@@ -220,7 +220,7 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
     def list_futures() -> str:
         """The futures set-up the person chose at the CLI: per root (ES, NQ, ...) its contract spec (months, multiplier, expiry
         rule, time zone, session text), the contracts being collected with their expiry dates and, when roll days are set, today's
-        front contract; `roll_days` (null = not set, so `ROOT:FUT:front` is refused), the overnight `schedule`, `collecting` and why not.
+        front contract; `roll_days` (null = not set, so `ROOT:FUT:front` is refused), the fetch `schedule`, `collecting` and why not.
         Futures symbols: `ES:FUT:2026-12` is a stored raw contract; `ES:FUT:front` is resolved on read to the current front contract
         (the reply says which one) and is NOT a continuous series. Futures data is `unofficial` or `delayed`, never real time and not
         for execution. Returns JSON text."""

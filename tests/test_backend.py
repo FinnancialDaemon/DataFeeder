@@ -21,6 +21,12 @@ SECRET = "s3cr3tPassw0rd"
 URL = f"postgresql://feeder:{SECRET}@db.example.com:5432/market"
 
 
+@pytest.fixture(autouse=True)
+def default_backend_rules(monkeypatch):
+    """This module tests the choice of backend itself, so the suite's forced SQLite (conftest) is removed."""
+    monkeypatch.delenv("DATAFEEDER_DB_URL", raising=False)
+
+
 @pytest.fixture
 def inst(temp_home):
     return get_instance("paper", temp_home)
@@ -35,11 +41,36 @@ def cli(inst, *argv, stdin=None, monkeypatch=None):
     return code, "\n".join(lines)
 
 
-def test_default_is_sqlite_and_nothing_is_written(inst):
+def test_a_new_instance_defaults_to_postgres_and_without_a_dsn_fails_clearly(inst, monkeypatch):
+    with pytest.raises(ConfigError) as e:
+        dbconfig.resolve(inst)
+    msg = str(e.value)
+    assert "default backend" in msg and "db use postgres --dsn-stdin" in msg and "DATAFEEDER_DB_URL" in msg and "db use sqlite" in msg
+    assert not inst.backend_file.exists() and not inst.market_db.exists()          # no silent fallback, nothing written
+    code, text = cli(inst, "status")
+    assert code != 0 and "db use postgres" in text and not inst.market_db.exists()
+    dbconfig.save_dsn(inst, URL)
     be = dbconfig.resolve(inst)
-    assert (be.kind, be.source) == ("sqlite", "default") and not inst.backend_file.exists()
-    code, text = cli(inst, "db", "status")
-    assert code == 0 and "backend: sqlite (from default)" in text and str(inst.market_db) in text
+    assert (be.kind, be.source, be.schema) == ("postgres", "default", "datafeeder_paper") and SECRET not in repr(be)
+
+
+def test_an_existing_sqlite_instance_keeps_working_without_a_choice(inst, monkeypatch):
+    inst.root.mkdir(parents=True)
+    inst.market_db.write_bytes(b"")                              # a market.db from before the default changed
+    be = dbconfig.resolve(inst)
+    assert be.kind == "sqlite" and "existing market.db" in be.source and "db migrate" in be.source
+    assert cli(inst, "db", "status")[0] == 0
+
+
+def test_explicit_sqlite_choice_beats_the_default(inst, monkeypatch):
+    assert cli(inst, "db", "use", "sqlite")[0] == 0              # works with no DSN anywhere
+    assert dbconfig.resolve(inst).kind == "sqlite" and cli(inst, "status")[0] == 0
+
+
+def test_status_names_the_real_backend(inst, monkeypatch):
+    monkeypatch.setenv("DATAFEEDER_DB_URL", "sqlite")
+    code, text = cli(inst, "status")
+    assert code == 0 and text.splitlines()[0].startswith("sqlite (market.db): ")
 
 
 def test_use_sqlite_writes_the_bootstrap_file_outside_the_database(inst):
@@ -119,7 +150,7 @@ def test_use_postgres_saves_the_dsn_without_printing_it_and_status_hides_the_pas
 
 def test_use_postgres_without_any_dsn_is_refused(inst):
     code, text = cli(inst, "db", "use", "postgres", "--no-check")
-    assert code == 1 and "no connection string" in text and not inst.backend_file.exists()
+    assert code == 1 and "connection string" in text and not inst.backend_file.exists()
 
 
 def test_migrate_needs_two_different_backends(inst):
@@ -144,7 +175,7 @@ def test_the_core_runs_and_imports_no_psycopg_with_sqlite(tmp_path):
             "s = dbconfig.open_store(i)\ns.append_bars('A','1d',[{'ts':'2026-01-02','open':1,'high':2,'low':1,'close':2,'volume':3}])\ns.close()\n"
             "assert 'psycopg' not in sys.modules and 'psycopg_pool' not in sys.modules\nprint('ok')")
     r = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True,
-                       env={**os.environ, "PYTHONPATH": str(SRC.parent)})
+                       env={**os.environ, "PYTHONPATH": str(SRC.parent), "DATAFEEDER_DB_URL": "sqlite"})
     assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr
 
 

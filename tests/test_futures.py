@@ -87,8 +87,7 @@ def configure(store, *, roll=8, schedule=True, roots=("ES", "NQ"), enable=True):
         store.set_setting(settings.PROVIDERS_KEY, [{"name": "fakefut", "adapter": "fakefut", "interval_s": 0, "enabled": True,
                                                     "backfill_days": None}], **kw)
     if schedule:
-        futures.set_schedule(store, futures.make_schedule("fakefut", 600, "18:00", "09:30", NY, futures.parse_days("sun,mon,tue,wed,thu"),
-                                                          "18:10"), **kw)
+        futures.set_schedule(store, futures.make_schedule("fakefut", NY), **kw)
 
 
 # ---- symbols, specs, front -------------------------------------------------------------------------------------------
@@ -137,26 +136,39 @@ def test_spec_validation_is_loud():
     assert futures.validate_spec({**good, "months": [12, 3, 3, 9, 6]})["months"] == [3, 6, 9, 12]
 
 
-def test_overnight_window():
-    s = futures.make_schedule("p", 600, "18:00", "09:30", NY, futures.parse_days("sun,mon,tue,wed,thu"))
-    assert futures.in_window(SUN_EVENING, s) and futures.in_window(MON_MORNING, s) and futures.in_window(MON_EVENING, s)
-    assert not futures.in_window(MON_NOON, s)
-    assert not futures.in_window(SAT_EVENING, s)                       # Saturday evening starts no window
-    assert not futures.in_window(utc(2026, 11, 7, 11), s)              # Saturday morning follows a Friday evening: not a start day
-    assert futures.in_window(utc(2026, 11, 9, 14, 29), s) and not futures.in_window(utc(2026, 11, 9, 14, 30), s)      # 09:29 in, 09:30 out
-    assert futures.in_window(utc(2026, 11, 9, 23, 0), s)               # Mon 18:00 ET sharp
+def test_fetch_times_and_their_weekdays():
+    s = futures.make_schedule("p", NY)                                   # the example seed: 18:15 Sun-Thu, 08:00 Mon-Fri
+    assert s["fetches"] == [{"at": "08:00", "days": [0, 1, 2, 3, 4]}, {"at": "18:15", "days": [0, 1, 2, 3, 6]}]
+    assert futures.due_times(MON_MORNING, s) == []                       # Monday 06:00 ET: nothing yet
+    assert futures.due_times(MON_NOON, s) == ["08:00"]
+    assert futures.due_times(MON_EVENING, s) == ["08:00", "18:15"]       # Mon 19:00 ET
+    assert futures.due_times(SUN_EVENING, s) == ["18:15"]                # Sunday has no morning fetch
+    assert futures.due_times(utc(2026, 11, 6, 23, 30), s) == ["08:00"]   # Friday 18:30 ET: the evening fetch is not a Friday one
+    assert futures.due_times(SAT_EVENING, s) == []                       # Saturday: none
+    assert futures.due_times(MON_NOON, futures.make_schedule("p", NY, futures.parse_fetches(["13:00=mon", "07:00"]))) == ["07:00"]
     with pytest.raises(futures.FuturesError):
-        futures.make_schedule("p", 0, "18:00", "09:30", NY, [0])
+        futures.make_schedule("p", NY, [{"at": "25:00", "days": [0]}])
     with pytest.raises(futures.FuturesError):
-        futures.make_schedule("p", 60, "18:00", "18:00", NY, [0])
+        futures.make_schedule("p", NY, [{"at": "08:00", "days": []}])
+    with pytest.raises(futures.FuturesError):
+        futures.make_schedule("p", NY, [])
+    with pytest.raises(futures.FuturesError):
+        futures.make_schedule("p", "Mars/Base")
     with pytest.raises(futures.FuturesError):
         futures.parse_days("sun,funday")
 
 
-def test_window_follows_daylight_saving():
-    s = futures.make_schedule("p", 600, "18:00", "09:30", NY, [0, 1, 2, 3, 4])
-    assert futures.in_window(utc(2026, 7, 7, 22, 30), s) and not futures.in_window(utc(2026, 7, 7, 21, 30), s)       # EDT: 18:00 ET = 22:00 UTC
-    assert futures.in_window(utc(2026, 12, 8, 23, 30), s) and not futures.in_window(utc(2026, 12, 8, 22, 30), s)     # EST: 18:00 ET = 23:00 UTC
+def test_fetch_times_follow_daylight_saving():
+    s = futures.make_schedule("p", NY)
+    assert futures.due_times(utc(2026, 7, 7, 12, 1), s) == ["08:00"] and futures.due_times(utc(2026, 7, 7, 11, 59), s) == []      # EDT: 08:00 ET = 12:00 UTC
+    assert futures.due_times(utc(2026, 12, 8, 13, 1), s) == ["08:00"] and futures.due_times(utc(2026, 12, 8, 12, 59), s) == []    # EST: 13:00 UTC
+
+
+def test_an_old_window_schedule_reads_as_the_example_times(store):
+    store.set_setting(futures.SCHEDULE_KEY, {"provider": "p", "interval_s": 600.0, "start": "18:00", "end": "09:30", "tz": NY,
+                                             "days": [6, 0], "bars_at": "18:10"}, actor="t", reason="t")
+    s = futures.schedule(store)
+    assert s["migrated"] and s["provider"] == "p" and [f["at"] for f in s["fetches"]] == ["18:15", "08:00"]
 
 
 # ---- settings on both backends ---------------------------------------------------------------------------------------
@@ -164,7 +176,7 @@ def test_settings_roundtrip_has_no_defaults(store):
     assert futures.instruments(store) == {} and futures.roll_days(store) is None and futures.schedule(store) is None
     configure(store, roots=("ES", "YM"))
     assert sorted(futures.instruments(store)) == ["ES", "YM"] and futures.roll_days(store) == 8
-    assert futures.schedule(store)["bars_at"] == "18:10"
+    assert futures.schedule(store)["fetches"][0]["at"] == "08:00"
     with pytest.raises(futures.FuturesError, match="already exists"):
         futures.adopt_example(store, "ES", actor="t", reason="t")
     futures.set_instrument(store, "es", {"contracts": 3}, actor="t", reason="t")
@@ -212,73 +224,66 @@ def scheduler(store, clock, fetcher):
     return Scheduler(store, fetcher, clock, lambda: settings.stored_providers(store), futures=lambda now: futures.plan(store, now))
 
 
-def test_quotes_only_inside_the_window_at_the_users_interval(store):
-    clock, f = FakeClock(MON_NOON), Fetcher()
+def test_each_fetch_runs_once_per_local_date_at_its_time(store):
+    clock, f = FakeClock(MON_MORNING), Fetcher()                             # Mon 06:00 ET
     store.clock = clock
-    configure(store, schedule=True)
+    configure(store)
     s = scheduler(store, clock, f)
-    assert s.tick() == {} and f.calls == []                                 # Monday noon ET: outside the window
-    clock.advance(hours=-6)                                                  # Monday 06:00 ET
+    assert s.tick() == {} and f.calls == []                                  # no overnight polling: nothing before a fetch time
+    clock.advance(hours=2, minutes=1)                                        # 08:01 ET
     reports = s.tick()
-    assert set(reports) == {"futures:quotes"} and reports["futures:quotes"].quotes == 4
+    assert set(reports) == {"futures:fetch"} and reports["futures:fetch"].quotes == 4 and reports["futures:fetch"].new_bars == 8
     assert sorted(set(c.rsplit("/", 1)[1] for c in f.calls)) == ["ES:FUT:2026-12", "ES:FUT:2027-03", "NQ:FUT:2026-12", "NQ:FUT:2027-03"]
     assert store.last_quote("ES:FUT:2026-12")["source"] == "fakefut"
-    assert s.tick() == {}                                                    # not due again yet
-    clock.advance(seconds=700)
-    assert set(s.tick()) == {"futures:quotes"}
-    assert {h["source"]: h["ok"] for h in store.source_health()}["futures:quotes"] is True
+    assert [b["ts"] for b in store.read_bars("ES:FUT:2026-12")] == ["2026-11-05", "2026-11-06"] and store.read_bars("ES:FUT:front") == []
+    n = len(f.calls)
+    for _ in range(3):
+        clock.advance(minutes=20)
+        if clock.now() < utc(2026, 11, 9, 23, 15):
+            assert s.tick() == {}                                            # the 900 s polling is gone
+    assert len(f.calls) == n
+    clock.advance(hours=11)                                                  # past 18:15 ET
+    assert set(s.tick()) == {"futures:fetch"}
+    assert s.tick() == {}                                                    # done for this local date
+    clock.advance(hours=13)                                                  # Tue 08:xx ET
+    assert set(s.tick()) == {"futures:fetch"}                                # next local date
+    assert {h["source"]: h["ok"] for h in store.source_health()}["futures:fetch"] is True
 
 
-def test_daily_bars_run_once_per_local_day_after_bars_at(store):
-    clock, f = FakeClock(SUN_EVENING), Fetcher()                             # Sun 19:00 ET: bars_at is 18:10, already past
+def test_a_failed_fetch_retries_after_a_pause_and_gives_up_after_three_tries(store):
+    clock, f = FakeClock(SUN_EVENING), Fetcher(fail=("/bars/",))             # Sun 19:00 ET: the 18:15 time has passed
     store.clock = clock
     configure(store)
     s = scheduler(store, clock, f)
-    first = s.tick()
-    assert set(first) == {"futures:quotes", "futures:bars"} and first["futures:bars"].new_bars == 8
-    assert [b["ts"] for b in store.read_bars("ES:FUT:2026-12")] == ["2026-11-05", "2026-11-06"]
-    assert store.read_bars("ES:FUT:front") == []                              # the alias is never stored
-    clock.advance(seconds=700)
-    assert "futures:bars" not in s.tick()                                    # same local date: done
-    clock.advance(hours=24)
-    assert "futures:bars" in s.tick()                                        # next local date
-
-
-def test_bars_wait_until_bars_at_and_failed_bars_retry(store):
-    clock, f = FakeClock(utc(2026, 11, 8, 22, 5)), Fetcher(fail=("/bars/",))     # Sun 17:05 ET: before the window and before bars_at
-    store.clock = clock
-    configure(store)
-    s = scheduler(store, clock, f)
-    assert s.tick() == {}
-    clock.advance(minutes=60)                                                # 18:05 ET: in window, before 18:10
-    assert set(s.tick()) == {"futures:quotes"}
-    clock.advance(minutes=6)                                                 # 18:11 ET: bars_at has passed
-    rep = s.tick()["futures:bars"]
-    assert rep.failed and store.read_bars("ES:FUT:2026-12") == []
+    assert s.tick()["futures:fetch"].failed and store.read_bars("ES:FUT:2026-12") == []
     clock.advance(minutes=1)
-    assert "futures:bars" not in s.tick()                                    # failed: backed off, not hammered
-    f.fail = ()
-    clock.advance(hours=2)
-    assert s.tick()["futures:bars"].new_bars == 8                            # retried later and then succeeded
+    assert s.tick() == {}                                                    # backed off, not hammered
+    clock.advance(minutes=5)
+    assert s.tick()["futures:fetch"].failed                                  # 2nd try
+    clock.advance(minutes=6)
+    assert s.tick()["futures:fetch"].failed                                  # 3rd try
     clock.advance(minutes=30)
-    assert "futures:bars" not in s.tick()                                    # done for this local date
+    assert s.tick() == {}                                                    # given up for this slot until the next date
+    f.fail = ()
+    clock.advance(hours=24)
+    assert s.tick()["futures:fetch"].new_bars == 8
 
 
 def test_one_failing_contract_never_stops_the_others(store):
-    clock, f = FakeClock(MON_MORNING), Fetcher(fail=("ES:FUT:2026-12",))
+    clock, f = FakeClock(MON_NOON), Fetcher(fail=("ES:FUT:2026-12",))
     store.clock = clock
     configure(store)
-    rep = scheduler(store, clock, f).tick()["futures:quotes"]
-    assert rep.quotes == 3 and rep.symbols_failed == 1 and len(rep.errors) == 1
+    rep = scheduler(store, clock, f).tick()["futures:fetch"]
+    assert rep.quotes == 3 and rep.symbols_failed == 1 and len(rep.errors) == 2   # its bars and its quote
 
 
-def test_collect_once_runs_futures_regardless_of_the_window(store):
-    clock, f = FakeClock(MON_NOON), Fetcher()
+def test_collect_once_runs_futures_regardless_of_the_time(store):
+    clock, f = FakeClock(MON_MORNING), Fetcher()
     store.clock = clock
     configure(store)
     reports = scheduler(store, clock, f).collect_once()
-    assert set(reports) == {"futures:quotes", "futures:bars"} and reports["futures:quotes"].quotes == 4
-    assert futures.plan(store, MON_NOON)["in_window"] is False
+    assert set(reports) == {"futures:fetch"} and reports["futures:fetch"].quotes == 4 and reports["futures:fetch"].new_bars == 8
+    assert futures.plan(store, MON_MORNING)["due_times"] == []
 
 
 def test_expired_contracts_are_no_longer_collected(store):
@@ -388,7 +393,7 @@ def test_futures_route_shows_the_users_setup_read_only(api):
     es = next(i for i in body["instruments"] if i["root"] == "ES")
     assert es["front"] == {"symbol": "ES:FUT:2026-12", "expiry": "2026-12-18", "resolved_on": "2026-11-09"}
     assert [c["symbol"] for c in es["contracts_collected"]] == ["ES:FUT:2026-12", "ES:FUT:2027-03"] and es["multiplier"] == 50.0
-    assert body["roll_days"] == 8 and body["schedule"]["start"] == "18:00" and body["collecting"] and body["data_quality"] == "unofficial"
+    assert body["roll_days"] == 8 and body["schedule"]["fetches"][1] == {"at": "18:15", "days": [0, 1, 2, 3, 6]} and body["collecting"] and body["data_quality"] == "unofficial"
     assert api("/v1/futures?x=1")[0] == 422
     for method in ("POST", "PUT", "DELETE", "PATCH"):
         assert api("/v1/futures", method)[0] == 405
@@ -433,7 +438,7 @@ def test_cli_nothing_is_set_by_default_and_examples_are_labelled(inst):
     code, text = cli(inst, "futures", "list")
     assert code == 0 and "no futures instruments" in text and "roll days: not set" in text and "schedule: not set" in text
     code, text = cli(inst, "futures", "examples")
-    assert "example, not a recommendation" in text and all(r in text for r in ("ES", "NQ", "YM", "RTY"))
+    assert "example, not a recommendation" in text and all(r in text for r in ("ES", "NQ", "YM")) and "RTY" not in text
     assert cli(inst, "futures", "roll-days", "show")[1] == "roll days: not set"
     code, text = cli(inst, "futures", "resolve", "ES:FUT:front")
     assert code == 2 and "no futures instrument" in text
@@ -446,7 +451,7 @@ def test_cli_manage_instruments_roll_days_and_schedule(inst):
                      "--contracts", "1", "--tz", NY, "--session", "Sun-Fri")
     assert code == 0, text
     with pytest.raises(SystemExit):
-        cli(inst, "futures", "add", "RTY", "--months", "3")                               # every spec flag is required: no defaults
+        cli(inst, "futures", "add", "ZZ", "--months", "3")                               # every spec flag is required: no defaults
     code, text = cli(inst, "futures", "set", "YM", "--contracts", "2")
     assert code == 0 and "YM" in cli(inst, "futures", "list")[1]
     assert cli(inst, "futures", "set", "YM")[0] == 2
@@ -455,11 +460,11 @@ def test_cli_manage_instruments_roll_days_and_schedule(inst):
     assert cli(inst, "futures", "roll-days", "set", "500")[0] == 2
     code, text = cli(inst, "futures", "resolve", "es:fut:front")
     assert code == 0 and "ES:FUT:front -> ES:FUT:2026-12" in text
-    code, text = cli(inst, "futures", "schedule", "set", "--provider", "fakefut", "--interval", "600", "--start", "18:00", "--end", "09:30",
-                     "--tz", NY, "--days", "sun,mon,tue,wed,thu", "--bars-at", "18:10")
-    assert code == 0 and "quotes every 600s from 18:00 to 09:30" in text
-    assert cli(inst, "futures", "schedule", "set", "--provider", "fakefut", "--interval", "600", "--start", "25:00", "--end", "09:30",
-               "--tz", NY, "--days", "sun")[0] == 2
+    code, text = cli(inst, "futures", "schedule", "set", "--provider", "fakefut", "--tz", NY, "--at", "18:15=sun,mon,tue,wed,thu", "--at", "08:00=mon,tue,wed,thu,fri")
+    assert code == 0 and "08:00 on mon,tue,wed,thu,fri; 18:15 on mon,tue,wed,thu,sun" in text and "example" not in text
+    code, text = cli(inst, "futures", "schedule", "set", "--provider", "fakefut")
+    assert code == 0 and "example, not a recommendation" in text and "18:15" in text and "08:00" in text      # the seed, labelled
+    assert cli(inst, "futures", "schedule", "set", "--provider", "fakefut", "--at", "25:00")[0] == 2
     code, text = cli(inst, "futures", "list")
     assert "idle:" in text and "not stored" in text                                      # the provider is not enabled: nothing collects
     assert cli(inst, "futures", "rm", "YM")[0] == 0 and cli(inst, "futures", "rm", "YM")[0] == 2
@@ -474,10 +479,9 @@ def test_cli_collect_once_and_reads_with_the_fake_provider(inst):
     store.set_setting(settings.PROVIDERS_KEY, [{"name": "fakefut", "adapter": "fakefut", "interval_s": 0, "enabled": True,
                                                 "backfill_days": None}], actor="t", reason="t")
     store.close()
-    cli(inst, "futures", "schedule", "set", "--provider", "fakefut", "--interval", "600", "--start", "18:00", "--end", "09:30",
-        "--tz", NY, "--days", "sun,mon", "--bars-at", "18:10")
+    cli(inst, "futures", "schedule", "set", "--provider", "fakefut", "--tz", NY, "--at", "18:15=sun,mon")
     code, text = cli(inst, "collect", "once", fetcher=Fetcher())
-    assert code == 0 and "futures:quotes" in text and "2 quotes" in text and "futures:bars" in text, text
+    assert code == 0 and "futures:fetch" in text and "2 quotes" in text and "4 new bars" in text, text
     code, text = cli(inst, "bars", "ES:FUT:front")
     assert code == 0 and "ES:FUT:front -> ES:FUT:2026-12" in text and "7402.0000" in text
     assert "7400.25" in cli(inst, "quote", "ES:FUT:2026-12")[1]
@@ -539,28 +543,25 @@ def test_partial_bars_failure_does_not_refetch_the_successes_all_day(store):
     configure(store)
     s = scheduler(store, clock, f)
     s.tick()
-    n = sum("/bars/" in c for c in f.calls)
+    n = len(f.calls)
     clock.advance(minutes=30)
-    s.tick()
-    assert sum("/bars/" in c for c in f.calls) == n
+    assert s.tick() == {} and len(f.calls) == n
 
 
 # ---- user decisions on the review risks --------------------------------------------------------------------------------
-def test_schedule_interval_has_a_minimum_of_60_seconds():
-    days = futures.parse_days("sun,mon")
-    with pytest.raises(futures.FuturesError, match="60"):
-        futures.make_schedule("p", 59, "18:00", "09:30", NY, days)
-    assert futures.make_schedule("p", 60, "18:00", "09:30", NY, days)["interval_s"] == 60.0
-
-
-def test_daily_bars_respect_the_days_setting(store):
-    clock, f = FakeClock(utc(2026, 11, 8, 2)), Fetcher()                      # Sat 2026-11-07 21:00 ET; days are sun..thu
+def test_fetches_respect_their_weekdays(store):
+    clock, f = FakeClock(utc(2026, 11, 8, 2)), Fetcher()                      # Sat 2026-11-07 21:00 ET
     store.clock = clock
     configure(store)
     s = scheduler(store, clock, f)
-    assert futures.schedule(store)["days"] == [0, 1, 2, 3, 6] and "futures:bars" not in s.tick()
-    clock.advance(hours=22)                                                   # Sun 19:00 ET: a day in the list
-    assert "futures:bars" in s.tick()
+    assert s.tick() == {}                                                     # Saturday: no fetch day
+    clock.advance(hours=22)                                                   # Sun 19:00 ET: the Sunday evening fetch
+    assert "futures:fetch" in s.tick()
+
+
+def test_rty_and_m2k_are_not_shipped_examples_or_known_roots():
+    for r in ("RTY", "M2K"):
+        assert r not in [e["root"] for e in futures.EXAMPLE_INSTRUMENTS] and r not in providers.YAHOO_ROOTS
 
 
 def test_a_realtime_provider_is_capped_at_delayed_for_futures(api, monkeypatch):

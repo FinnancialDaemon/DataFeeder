@@ -9,7 +9,7 @@ import os
 import signal
 import threading
 
-from datafeeder import futures as futures_mod, lists, settings, sink
+from datafeeder import futures as futures_mod, lists, market as market_mod, settings, sink
 from datafeeder.api import FeederContext, make_server
 from datafeeder.clock import SystemClock
 from datafeeder.crawler import Scheduler
@@ -41,6 +41,9 @@ class StoreSettings:
     def futures(self, now) -> dict | None:
         return futures_mod.plan(self.store, now)
 
+    def market(self, now):
+        return market_mod.current_phase(self.store, now)
+
     def fetcher(self):
         """Rebuilt only when the domain list or the contact changed."""
         if self._injected is not None:
@@ -64,7 +67,7 @@ class _SettingsFetcher:
 
 
 def _schedule_thread(cfg, store, clock, stop, poll_s, out, lost=None):
-    scheduler = Scheduler(store, _SettingsFetcher(cfg), clock, cfg.providers, cfg.watchlist, cfg.levels, cfg.futures)
+    scheduler = Scheduler(store, _SettingsFetcher(cfg), clock, cfg.providers, cfg.watchlist, cfg.levels, cfg.futures, market=cfg.market)
     while not stop.is_set():
         try:
             store.check_writer_lock()        # Postgres: the single-writer lock must still be held, else stop
@@ -81,6 +84,9 @@ def _schedule_thread(cfg, store, clock, stop, poll_s, out, lost=None):
         stop.wait(poll_s)
 
 
+OLD_HEALTH_ROWS = ("futures:quotes", "futures:bars")
+
+
 def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None, clock=None, poll_s=TICK_POLL_S,
         handle_signals=True) -> int:
     """Run the daemon in the foreground until `stop` is set or SIGTERM/SIGINT. Returns the exit code.
@@ -95,6 +101,7 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
     except (DataFeederError, OSError) as e:
         out(f"error: datafeeder could not open its database: {e}")
         return 1
+    store.prune_health(OLD_HEALTH_ROWS)                    # rows of the old futures schedule, which nothing writes now
     try:
         auth_db = dbconfig.auth_target(instance, store)
         AuthStore(auth_db, clock).close()                     # SQLite: creates the token file (mode 600) when absent

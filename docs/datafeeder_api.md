@@ -126,7 +126,7 @@ Rows of a database that predates the log are seeded once with `source: "migrated
 so their true first-seen time is unknown: an `asof` earlier than the migration returns nothing for them (history is not
 fabricated). `asof` only filters the log; it is a read, and no route writes.
 
-**Futures (`ROOT:FUT:YYYY-MM`, `ROOT:FUT:front`).** Equity-index futures (ES, NQ, YM, RTY, any root the person configures) are stored as raw
+**Futures (`ROOT:FUT:YYYY-MM`, `ROOT:FUT:front`).** Equity-index futures (ES, NQ, YM, any root the person configures) are stored as raw
 contracts in the same `bars` and `quotes` tables; the alias is never stored. A raw contract reads exactly like a stock symbol and needs
 no configuration (data of a removed instrument stays readable). `ROOT:FUT:front` is resolved **on read** to the raw contract that is the
 front one today (the date at the instrument's time zone), by the person's roll rule: the next contract takes over `roll_days` days before
@@ -137,7 +137,7 @@ stock adds nothing). The alias is **not a continuous or back-adjusted series**: 
 only, so bars across a roll are not comparable and a past date does not show the contract that was front then. Alias errors: **409**
 `front_unresolved` when no roll days are set (the person must run `futures roll-days set N`; name a contract meanwhile), **404**
 `not_found` when the root is not a configured instrument. Futures data is raw: no change, gap or indicator fields. Its `quality` is
-`unofficial` or `delayed` (section 5), never real time. Overnight quotes arrive only inside the window the person scheduled; daily bars
+`unofficial` or `delayed` (section 5), never real time. Quotes and daily bars arrive only at the local times the person scheduled (two a night in the example seed); daily bars
 are what the provider returns as daily bars, which is not necessarily the official settlement.
 
 ### GET /v1/bars (batch)
@@ -177,13 +177,12 @@ The futures set-up the person chose at the CLI (`datafeeder futures ...`), read-
    "contracts_collected": [{"symbol": "ES:FUT:2026-12", "year": 2026, "month": 12, "expiry": "2026-12-18"}],
    "front": {"symbol": "ES:FUT:2026-12", "expiry": "2026-12-18", "resolved_on": "2026-11-09"}}],
  "roll_days": 8, "front_resolvable": true,
- "schedule": {"provider": "...", "interval_s": 600.0, "start": "18:00", "end": "09:30", "tz": "America/New_York", "days": [6, 0, 1, 2, 3], "bars_at": "18:10"},
+ "schedule": {"provider": "...", "tz": "America/New_York", "fetches": [{"at": "08:00", "days": [0, 1, 2, 3, 4]}, {"at": "18:15", "days": [0, 1, 2, 3, 6]}]},
  "collecting": true, "not_collecting_because": [], "data_quality": "unofficial", "quality": "n/a"}
 ```
 
 `roll_days` is `null` (and `front_resolvable` false, every `front` null) until the person sets it; `schedule` is `null` until set (nothing is
-collected). `days` are weekdays (Monday 0) on which an overnight window STARTS; `start` later than `end` means overnight; `bars_at` is the
-local time of the once-a-day daily-settlement fetch (`null`: none scheduled). `contracts_collected` are the next `contracts` contracts
+collected). `fetches` are the local times (in `tz`) at which one fetch of quotes and daily bars runs, each with its weekdays (Monday 0). A schedule saved in the older window format adds `"migrated": true` and reads as the example times. `contracts_collected` are the next `contracts` contracts
 whose expiry is today or later. `collecting` is true only with a schedule, a stored and enabled provider whose adapter serves futures, and at
 least one instrument; otherwise `not_collecting_because` says why. `data_quality` is the quality of the schedule's provider; `quality` of
 this configuration answer is `n/a`. Multipliers, cycles and sessions are the person's data (the shipped ones are labelled "example, not a recommendation").
@@ -310,9 +309,9 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/bars/NVDA"        # 405
   whoever consumes them decides what to do.
 - datafeeder does no analysis: no indicators, no scores, no adjustment of prices.
 
-## 10. Settings in `market.db`
+## 10. Settings in the database
 
-What is collected is the user's choice, stored in `market.db` (tables `settings` and `settings_history`; never in code),
+What is collected is the user's choice, stored in the database (`market.db` on SQLite) (tables `settings` and `settings_history`; never in code),
 re-read by the scheduler on every tick (no restart needed):
 
 | Key | Content |
@@ -323,7 +322,9 @@ re-read by the scheduler on every tick (no restart needed):
 | `contact` | e-mail address put in the User-Agent (env `DATAFEEDER_CONTACT` overrides) |
 | `futures.instruments` | `{ROOT: {root, months, multiplier, expiry_rule, contracts, tz, session, name}}` (none by default) |
 | `futures.roll_days` | whole number 0-90: front rolls to the next contract this many days before expiry (unset by default) |
-| `futures.schedule` | `{provider, interval_s, start, end, tz, days, bars_at}`: the overnight quote window and daily bars time (unset by default) |
+| `futures.schedule` | `{provider, tz, fetches: [{at, days}]}`: the local fetch times (unset by default; `schedule set` without `--at` stores the labelled example 18:15 / 08:00 New York) |
+| `market.tz`, `market.open`, `market.close`, `market.lead_minutes`, `market.afterhours_interval_s`, `market.afterhours_end` | the market clock for quotes (see `datafeeder.md`); unset = labelled example seed (America/New_York, 09:30, 16:00, 60, 3600, 20:00) |
+| `market.holidays` | `[{day, kind, close, name}]`; unset = the shipped NYSE 2026-2027 example list |
 
 Lists and levels have their own tables in `market.db` (`levels`, `lists`, `list_members`, `lists_history`), also CLI-only:
 a level is `(name, provider, kind bars|quotes, timeframe, interval_s, max_symbols, description)`; a list is `(name, level, description)`
@@ -345,11 +346,11 @@ the shipped example (`cboe`) is labelled "example, not a recommendation".
 ## 11b. How to add a futures instrument
 
 1. `datafeeder futures adopt ES` (a shipped example, "example, not a recommendation") or `futures add ROOT --months 3,6,9,12 --multiplier 50
-   --expiry-rule third_friday --contracts 2 --tz America/New_York [--session TEXT]`; any root can be added (YM, RTY, ...). Check the spec against the exchange.
+   --expiry-rule third_friday --contracts 2 --tz America/New_York [--session TEXT]`; any root can be added (YM, ...). Check the spec against the exchange.
 2. `datafeeder futures roll-days set N` (needed only to read `ROOT:FUT:front`; collection names raw contracts).
 3. Enable a provider whose adapter serves futures and allow its host (`providers enable NAME`, `domains allow HOST`). No such provider is shipped or enabled.
-4. `datafeeder futures schedule set --provider NAME --interval 600 --start 18:00 --end 09:30 --tz America/New_York --days sun,mon,tue,wed,thu [--bars-at 18:10]`.
-5. `datafeeder futures list` shows the contracts collected, today's front and why it is idle if it is; `collect once` fetches now regardless of the window;
+4. `datafeeder futures schedule set --provider NAME [--tz America/New_York] [--at 18:15=sun,mon,tue,wed,thu --at 08:00=mon,tue,wed,thu,fri]` (without `--at` the labelled example times are stored).
+5. `datafeeder futures list` shows the contracts collected, today's front and why it is idle if it is; `collect once` fetches now regardless of the times;
    then `GET /v1/bars/ES:FUT:front`. Futures symbols cannot be put in `watch` or `lists`.
 
 ## 12. Stability

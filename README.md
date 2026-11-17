@@ -1,7 +1,7 @@
 # DataFeeder
 
 A standalone service for market prices: it collects daily bars and quote snapshots from the providers you enable, stores
-them in its own SQLite database (`market.db`; optionally PostgreSQL/TimescaleDB instead, see `docs/datafeeder.md`) and serves them over a small **read-only REST API** and, for agents, an
+them in PostgreSQL (TimescaleDB where the server has it; the default backend, needs a connection string) or, as an explicit opt-in, in its own SQLite database (`market.db`, `datafeeder db use sqlite`); see `docs/datafeeder.md`) and serves them over a small **read-only REST API** and, for agents, an
 **MCP server with a skill**.
 
 **That is all it does.** No news (that is [NewsFeeder](../NewsFeeder)), no indicators, scores, charts or analysis, no orders.
@@ -45,9 +45,11 @@ Options (also as env vars): `--home` / `DATAFEEDER_HOME` (default `~/.datafeeder
 `DATAFEEDER_INSTANCE` (default `default`), `--port` / `DATAFEEDER_PORT` (default 8703; 8803 for instance `live`).
 `python -m datafeeder --instance paper --home DIR --port N` runs the daemon in the foreground.
 
-Equity-index futures (ES, NQ first; YM, RTY and any root you add) are a second instrument type: symbols `ES:FUT:2026-12` (a raw contract, the only thing stored) and
-`ES:FUT:front` (resolved on read by a roll rule you set). Raw overnight quotes on a schedule you set and daily bars; data quality is `unofficial` or `delayed`, never
-real time. Nothing is enabled or defaulted. The one futures adapter, `yahoo`, is an unofficial example that serves the front contract only and whose terms forbid automated access (personal research, your own risk; see `docs/datafeeder.md`). Manage it with `datafeeder futures ...`.
+Equity-index futures (ES, NQ first; YM and any root you add) are a second instrument type: symbols `ES:FUT:2026-12` (a raw contract, the only thing stored) and
+`ES:FUT:front` (resolved on read by a roll rule you set). Raw quotes and daily bars fetched at a few local times a day that you set (the example seed: 18:15 and 08:00 New York; no overnight polling); data quality is `unofficial` or `delayed`, never
+real time. Nothing is enabled or defaulted. The one futures adapter, `yahoo`, is an unofficial example that serves the front contract only and whose terms forbid automated access (personal research, your own risk; see `docs/datafeeder.md`). Manage it with `datafeeder futures ...`. RTY and M2K are not supported (an existing install removes them with `datafeeder futures rm RTY` and `datafeeder futures rm M2K`; stored data is kept).
+
+Quotes follow a **market clock** you can edit (`datafeeder market show|set|holidays ...`; example seed: standard interval from 60 min before the 09:30 New York open until 16:00, hourly until 20:00, then paused; weekends and the listed NYSE holidays are paused). Storage: PostgreSQL is the default backend (set a connection string with `datafeeder db use postgres --dsn-stdin`); SQLite is an explicit opt-in (`datafeeder db use sqlite`).
 
 ## Docs
 - `docs/install.md`: `install.sh` and `setup.sh` (flags, what they do and never do, uninstall, MCP registration).
