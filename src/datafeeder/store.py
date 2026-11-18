@@ -7,13 +7,14 @@ run can repeat, and a vendor revision of the last bar simply replaces it. Times 
 text. `ts` of a daily bar is the ISO date as the provider gave it.
 """
 import json
+import math
 import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from datafeeder import sink
+from datafeeder import market, sink
 from datafeeder.clock import Clock, SystemClock
 from datafeeder.errors import ConfigError
 
@@ -42,6 +43,12 @@ CREATE TABLE IF NOT EXISTS settings_history (
     key TEXT NOT NULL, old_value TEXT, new_value TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS quotes_symbol_ts ON quotes (symbol, ts);
+-- The newest quote of each symbol, kept as quotes are written, so reading it never scans `quotes` (which can be pruned by the
+-- user's quotes.retention_days setting; this table is not). Rebuilt from `quotes` when the table is first created.
+CREATE TABLE IF NOT EXISTS latest_quote (
+    symbol TEXT PRIMARY KEY, ts TEXT NOT NULL, source TEXT NOT NULL,
+    price REAL, bid REAL, ask REAL, volume REAL, prev_close REAL
+);
 -- Point-in-time log of bars: append-only, one row per version of a bar (ts = event time, ingest_time = when this feeder
 -- first stored that version). `bars` stays the current view; the log keeps first-seen values and revisions.
 CREATE TABLE IF NOT EXISTS bars_log (
@@ -84,6 +91,12 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE TABLE IF NOT EXISTS sink_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+# Newest quote per symbol (ties on ts: the smaller source name, as `last_quote` always chose). Plain SQL for both backends.
+LATEST_QUOTE_FILL = (
+    "INSERT INTO latest_quote (symbol, ts, source, price, bid, ask, volume, prev_close)"
+    " SELECT symbol, ts, source, price, bid, ask, volume, prev_close FROM ("
+    " SELECT symbol, ts, source, price, bid, ask, volume, prev_close,"
+    " ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ts DESC, source) AS rn FROM quotes) t WHERE rn = 1")
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 DETAIL_MAX = 300
 BAR_COLUMNS = "symbol, timeframe, ts, open, high, low, close, volume"
@@ -100,6 +113,18 @@ def _table(name: str) -> str:
     if name not in TABLES:
         raise ValueError(f"unknown table {name!r}")
     return name
+
+
+def valid_bar(o, h, l, c, v) -> bool:
+    """True when the OHLCV numbers can be a real bar: all finite, prices above 0, volume not negative, high >= low."""
+    if not all(math.isfinite(x) for x in (o, h, l, c, v)):
+        return False
+    return min(o, h, l, c) > 0 and v >= 0 and l <= h
+
+
+def _same(a, b) -> bool:
+    """Equality of two number tuples in which NaN equals NaN (a stored NaN must not look like a revision every time)."""
+    return len(a) == len(b) and all(x == y or (x != x and y != y) for x, y in zip(a, b))
 
 
 def fmt_time(dt: datetime) -> str:
@@ -134,7 +159,11 @@ class MarketStore:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         had_log = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bars_log'").fetchone()
+        had_latest = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='latest_quote'").fetchone()
         self.db.executescript(SCHEMA)
+        if not had_latest:               # migration: an older file has quotes but no latest_quote table yet
+            with self.db:
+                self.db.execute(LATEST_QUOTE_FILL)
         if not had_log:
             # An older file: its bars have no history. Seed one row per current bar, honestly marked 'migrated' with the
             # migration time as ingest_time (the real first-seen time is unknown). A new empty file seeds nothing.
@@ -192,8 +221,16 @@ class MarketStore:
 
     @staticmethod
     def _rows(symbol, timeframe, bars):
-        return [(symbol, timeframe, str(b["ts"]), float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"]),
-                 float(b["volume"])) for b in bars]
+        """Rows for the store. A bar that is not finite, has a non-positive price, has high < low or a negative volume is dropped, never stored (see `valid_bar`)."""
+        rows = []
+        for b in bars:
+            try:
+                o, h, l, c, v = (float(b[k]) for k in ("open", "high", "low", "close", "volume"))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if valid_bar(o, h, l, c, v):
+                rows.append((symbol, timeframe, str(b["ts"]), o, h, l, c, v))
+        return rows
 
     def _write_bars(self, rows, stamp, source) -> int:
         """Replace the current rows and log each changed version (caller holds the lock and the transaction). Returns
@@ -202,22 +239,38 @@ class MarketStore:
         fresh_symbol = bool(on and rows and self.db.execute(
             "SELECT 1 FROM bars_log WHERE symbol=? AND timeframe=? LIMIT 1", rows[0][:2]).fetchone() is None)
         self._upsert_bars(rows)
-        logged, new_ts = 0, []
+        logged, new_ts, to_log = 0, [], []
+        now = self.clock.now() if on else None
+        # One read for the latest logged version of every bar given (they lie in one ts range), not one query per bar.
+        latest = {}
+        if rows:
+            lo, hi = min(r[2] for r in rows), max(r[2] for r in rows)
+            for lr in self.db.execute(
+                    "SELECT ts, open, high, low, close, volume, ingest_time FROM bars_log WHERE symbol=? AND timeframe=?"
+                    f" AND ts>=? AND ts<=? ORDER BY ts, ingest_time, {self._SEQ}", (*rows[0][:2], lo, hi)).fetchall():
+                latest[lr[0]] = tuple(lr)[1:]            # rows come oldest version first, so the last one wins
         for r in rows:
-            last = self.db.execute(
-                "SELECT open, high, low, close, volume FROM bars_log WHERE symbol=? AND timeframe=? AND ts=?"
-                f" ORDER BY ingest_time DESC, {self._SEQ} DESC LIMIT 1", r[:3]).fetchone()
-            if last is None or tuple(last) != r[3:]:
-                self.db.execute(
-                    "INSERT INTO bars_log (symbol, timeframe, ts, ingest_time, source, open, high, low, close, volume)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?)", (*r[:3], stamp, source, *r[3:]))
+            last = latest.get(r[2])
+            if last is None or not _same(tuple(last)[:5], r[3:]):
+                to_log.append((*r[:3], stamp, source, *r[3:]))
+                latest[r[2]] = (*r[3:], stamp)
                 logged += 1
-            if last is None:
-                new_ts.append(r)
+            # A bar fact goes out once, when a version is seen after the session close (final), changed or not; see sink.py.
+            if on:
+                close = market.session_close(self, r[2])
+                if close is None:
+                    if last is None:
+                        new_ts.append((r, None))
+                elif now >= close and (last is None or str(last[5]) < fmt_time(close)):
+                    new_ts.append((r, close))
+        if to_log:
+            self.db.executemany(
+                "INSERT INTO bars_log (symbol, timeframe, ts, ingest_time, source, open, high, low, close, volume)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)", to_log)
         if on and new_ts:
             if fresh_symbol:          # a first backfill announces only its newest bar, not years of history
-                new_ts = [max(new_ts, key=lambda r: r[2])]
-            self._queue([sink.bar_fact(r[0], r[1], r[2]) for r in new_ts], stamp)
+                new_ts = [max(new_ts, key=lambda x: x[0][2])]
+            self._queue([sink.bar_fact(r[0], r[1], r[2], None if c is None else fmt_time(c)) for r, c in new_ts], stamp)
         return logged
 
     def _upsert_bars(self, rows) -> None:
@@ -292,6 +345,28 @@ class MarketStore:
             row = self.db.execute("SELECT MAX(ts) AS ts FROM bars WHERE symbol=? AND timeframe=?", (symbol, timeframe)).fetchone()
         return row["ts"]
 
+    def first_bar_ts(self, symbol: str, timeframe: str = "1d") -> str | None:
+        with self._lock:
+            row = self.db.execute("SELECT MIN(ts) AS ts FROM bars WHERE symbol=? AND timeframe=?", (symbol, timeframe)).fetchone()
+        return row["ts"]
+
+    def bar_dates(self, symbol: str, timeframe: str, start: str, end_exclusive: str) -> list[str]:
+        """Only the `ts` column of the stored bars with start <= ts < end_exclusive, oldest first (no OHLCV rows read)."""
+        with self._lock:
+            rows = self.db.execute("SELECT ts FROM bars WHERE symbol=? AND timeframe=? AND ts>=? AND ts<? ORDER BY ts",
+                                   (symbol, timeframe, start, end_exclusive)).fetchall()
+        return [r["ts"] for r in rows]
+
+    def bars_at(self, symbol: str, timeframe: str, dates) -> list[dict]:
+        """The stored bars on exactly these dates (a handful: the re-adjustment anchors), oldest first."""
+        dates = sorted(set(dates))
+        if not dates:
+            return []
+        with self._lock:
+            return [dict(r) for r in self.db.execute(
+                f"SELECT {BAR_COLUMNS} FROM bars WHERE symbol=? AND timeframe=? AND ts IN ({','.join('?' * len(dates))}) ORDER BY ts",
+                (symbol, timeframe, *dates)).fetchall()]
+
     def last_bar_source(self, symbol: str, timeframe: str = "1d") -> str | None:
         """The provider that stored the latest version of the newest logged bar of `symbol` (its quality is the bars' quality)."""
         with self._lock:
@@ -311,6 +386,22 @@ class MarketStore:
         row = (symbol, q["ts"], q["source"], q.get("price"), q.get("bid"), q.get("ask"), q.get("volume"), q.get("prev_close"))
         with self._lock, self.db:
             self._upsert_quote(row)
+            self.db.execute(
+                "INSERT INTO latest_quote (symbol, ts, source, price, bid, ask, volume, prev_close) VALUES (?,?,?,?,?,?,?,?)"
+                " ON CONFLICT (symbol) DO UPDATE SET ts=excluded.ts, source=excluded.source, price=excluded.price, bid=excluded.bid,"
+                " ask=excluded.ask, volume=excluded.volume, prev_close=excluded.prev_close"
+                " WHERE excluded.ts > latest_quote.ts OR (excluded.ts = latest_quote.ts AND excluded.source <= latest_quote.source)",
+                (row[0], row[1], row[2], *row[3:]))
+
+    def rebuild_latest_quote(self) -> None:
+        """Recompute `latest_quote` from `quotes` (after a migration copy). The caller holds the transaction."""
+        self.db.execute("DELETE FROM latest_quote")
+        self.db.execute(LATEST_QUOTE_FILL)
+
+    def prune_quotes(self, before_ts: str) -> int:
+        """Delete stored quotes with ts < before_ts (text compare). `latest_quote` is untouched. Returns the rows deleted."""
+        with self._lock, self.db:
+            return self.db.execute("DELETE FROM quotes WHERE ts < ?", (before_ts,)).rowcount
 
     def _upsert_quote(self, row) -> None:
         self.db.execute("INSERT OR REPLACE INTO quotes (symbol, ts, source, price, bid, ask, volume, prev_close)"
@@ -318,7 +409,7 @@ class MarketStore:
 
     def last_quote(self, symbol: str) -> dict | None:
         with self._lock:
-            row = self.db.execute(f"SELECT {QUOTE_COLUMNS} FROM quotes WHERE symbol=? ORDER BY ts DESC, source LIMIT 1", (symbol,)).fetchone()
+            row = self.db.execute(f"SELECT {QUOTE_COLUMNS} FROM latest_quote WHERE symbol=?", (symbol,)).fetchone()
         return dict(row) if row else None
 
     def summary(self) -> list[dict]:
@@ -328,8 +419,8 @@ class MarketStore:
                 "SELECT s.symbol, (SELECT COUNT(*) FROM bars b WHERE b.symbol=s.symbol AND b.timeframe='1d') AS bars,"
                 " (SELECT MIN(ts) FROM bars b WHERE b.symbol=s.symbol AND b.timeframe='1d') AS first_bar,"
                 " (SELECT MAX(ts) FROM bars b WHERE b.symbol=s.symbol AND b.timeframe='1d') AS last_bar,"
-                " (SELECT MAX(ts) FROM quotes q WHERE q.symbol=s.symbol) AS last_quote"
-                " FROM (SELECT symbol FROM bars UNION SELECT symbol FROM quotes) s ORDER BY s.symbol").fetchall()
+                " (SELECT ts FROM latest_quote q WHERE q.symbol=s.symbol) AS last_quote"
+                " FROM (SELECT symbol FROM bars UNION SELECT symbol FROM latest_quote) s ORDER BY s.symbol").fetchall()
         return [dict(r) for r in rows]
 
     # settings (the user's choices) --------------------------------------------------------------------------

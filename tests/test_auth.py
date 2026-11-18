@@ -87,3 +87,14 @@ def test_the_token_file_is_private_and_stores_no_secret(env, tmp_path, store_kin
         rows = [tuple(r) for t in ("tokens", "audit") for r in a._db.execute(f"SELECT * FROM {t}")]
     dump = " ".join(str(v) for row in rows for v in row)
     assert token.split("_", 2)[2] not in dump and token not in dump
+
+
+def test_audit_limit_returns_the_newest_rows_oldest_first(env):
+    clock, a = env
+    _, token = a.create("analyst")
+    for i in range(5):
+        clock.advance(seconds=1)
+        a.verify(token, "read")
+    everything = a.audit()
+    last3 = a.audit(limit=3)
+    assert [r.id for r in last3] == [r.id for r in everything][-3:]

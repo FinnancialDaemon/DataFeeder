@@ -277,6 +277,8 @@ class AuthStore:
         ctx = {"token_id": row["id"], "name": row["name"]}
         if row["revoked_at"] is not None:
             self._deny("rotate", "token is revoked", **ctx)
+        if _from_ts(row["expires_at"]) <= self._now():
+            self._deny("rotate", "token is expired; create a new one", **ctx)
         if grace < timedelta(0):
             self._deny("rotate", "grace cannot be negative", **ctx)
         if grace > MAX_GRACE:
@@ -310,9 +312,10 @@ class AuthStore:
             args += [token, token]
         if failed_only:
             sql += " AND ok=0"
-        sql += " ORDER BY id"
+        sql += " ORDER BY id DESC" if limit is not None else " ORDER BY id"      # a limit keeps the NEWEST rows, still shown oldest first
         if limit is not None:
             sql += " LIMIT ?"
             args.append(limit)
-        return [AuditRow(r["id"], _from_ts(r["at"]), r["token_id"], r["name"], r["event"], r["detail"], bool(r["ok"]))
+        rows = [AuditRow(r["id"], _from_ts(r["at"]), r["token_id"], r["name"], r["event"], r["detail"], bool(r["ok"]))
                 for r in self._db.execute(sql, args).fetchall()]
+        return rows[::-1] if limit is not None else rows

@@ -88,10 +88,13 @@ def provider_adapter(store, name: str) -> str | None:
 
 # ---- levels ---------------------------------------------------------------------------------------------------------
 def _positive(value, what):
+    """None, or a finite positive number within the mechanism bounds (settings.MAX_INTERVAL_S for an interval, MAX_COUNT otherwise)."""
+    import math
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        raise ListsError(f"{what} must be a positive number")
+    bound = settings.MAX_INTERVAL_S if what == "interval" else settings.MAX_COUNT
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0 or value > bound:
+        raise ListsError(f"{what} must be a finite positive number, at most {int(bound)}")
     return value
 
 

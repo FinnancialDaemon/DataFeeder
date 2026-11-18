@@ -109,6 +109,7 @@ def migrate(instance, clock, src_kind: str, dst_kind: str, *, replace_target: bo
         result = {}
         with target.db:
             result.update(_copy(source, target, MARKET, replace_target, out))
+            target.rebuild_latest_quote()                 # derived from quotes, not copied
         with dst_auth._db:
             if src_auth is not None:
                 result.update(_copy(_AuthIO(src_auth), _AuthIO(dst_auth), AUTH, replace_target, out))

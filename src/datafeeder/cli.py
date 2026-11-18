@@ -15,6 +15,8 @@
     market show|set [--tz Z] [--open HH:MM] [--close HH:MM] [--lead-minutes N] [--afterhours-interval S] [--afterhours-end HH:MM]
     market holidays list|add DATE --kind closed|early [--close HH:MM] [--name T]|rm DATE|reset|examples   (the market clock)
     adjust-tolerance show|set FRACTION               (re-adjustment check, e.g. 0.005 = 0.5%)
+    min-interval show|set SECONDS                    (least time between requests to one host)
+    quotes-retention show|set DAYS|clear|prune       (no default: nothing is deleted until you set it)
     contact show|set EMAIL                           (sent in the User-Agent)
     collect once [SYMBOL...] [--level NAME]          (every enabled provider and level now; the daemon does this on a schedule)
     bars SYMBOL [--start D] [--end D] [--limit N]    stored daily bars
@@ -86,6 +88,10 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _market(args, store, clock, out)
             if cmd == "adjust-tolerance":
                 return _adjust_tolerance(args, store, out)
+            if cmd == "min-interval":
+                return _min_interval(args, store, out)
+            if cmd == "quotes-retention":
+                return _quotes_retention(args, store, clock, out)
             if cmd == "contact":
                 return _contact(args, store, out)
             if cmd == "sink":
@@ -145,14 +151,15 @@ def _providers(args, store, out):
                 return 2
             by_name[name] = {"name": name, "adapter": example["adapter"]}
             stored.append(by_name[name])
-        if args.interval is not None and args.interval <= 0:
-            out("error: --interval must be a positive number of seconds")
+        if args.interval is not None and not settings.valid_interval(args.interval):
+            out(f"error: --interval must be a finite number of seconds above 0 and at most {int(settings.MAX_INTERVAL_S)}")
             return 2
         if args.backfill_days is not None and args.backfill_days <= 0:
             out("error: --backfill-days must be a positive number of days")
             return 2
         # No --interval: enabled for level use only (interval 0); the legacy watchlist is not collected for this provider.
-        by_name[name].update(enabled=True, interval_s=args.interval or 0)
+        # An existing stored interval is kept when --interval is not given (re-enabling must not reset it).
+        by_name[name].update(enabled=True, interval_s=args.interval if args.interval is not None else by_name[name].get("interval_s", 0) or 0)
         if args.backfill_days is not None:
             by_name[name]["backfill_days"] = args.backfill_days
         by_name[name].setdefault("backfill_days", None)
@@ -162,7 +169,8 @@ def _providers(args, store, out):
             return 2
         by_name[name]["enabled"] = False
     changed = store.set_setting(settings.PROVIDERS_KEY, stored, actor=ACTOR, reason=f"providers {cmd} {name}")
-    out(f"{name}: {('enabled, every ' + str(args.interval) + 's' if args.interval else 'enabled for levels only (no legacy interval)') if cmd == 'enable' else 'disabled'}"
+    kept = by_name[name].get("interval_s") or 0
+    out(f"{name}: {('enabled, every ' + str(kept) + 's' if kept else 'enabled for levels only (no legacy interval)') if cmd == 'enable' else 'disabled'}"
         + ("" if changed else " (no change)"))
     if cmd == "enable":
         out("the fetcher reaches only allowed domains: see 'domains list'")
@@ -362,6 +370,58 @@ def _lists(args, store, out):
     return 0
 
 
+def _min_interval(args, store, out):
+    if args.mi_cmd == "show":
+        stored = store.get_setting(settings.MIN_INTERVAL_KEY, None)
+        value = settings.min_interval(store)
+        out(f"fetch.min_interval: {value} s between requests to one host"
+            + ("" if settings.valid_min_interval(stored) else " (example default, not a recommendation; set your own)"))
+        return 0
+    try:
+        value = float(args.seconds)
+    except ValueError:
+        value = -1.0
+    if not settings.valid_min_interval(value):
+        out(f"error: seconds must be a finite number from 0 (no spacing) to {int(settings.MAX_MIN_INTERVAL)}")
+        return 2
+    changed = store.set_setting(settings.MIN_INTERVAL_KEY, value, actor=ACTOR, reason="min-interval set")
+    out(f"fetch.min_interval: {value} s" + ("" if changed else " (no change)") + " (the daemon applies it on its next tick)")
+    return 0
+
+
+def _quotes_retention(args, store, clock, out):
+    cmd = args.qr_cmd
+    days = settings.quotes_retention_days(store)
+    if cmd == "show":
+        out(f"quotes.retention_days: {days}" if days is not None else
+            "quotes.retention_days: not set (every quote is kept; nothing is deleted until you set a retention)")
+        return 0
+    if cmd == "set":
+        try:
+            value = float(args.days)
+        except ValueError:
+            value = 0.0
+        if not settings.valid_retention_days(value):
+            out(f"error: days must be a finite number above 0 and at most {settings.MAX_RETENTION_DAYS}")
+            return 2
+        changed = store.set_setting(settings.QUOTES_RETENTION_KEY, value, actor=ACTOR, reason="quotes-retention set")
+        out(f"quotes.retention_days: {value}" + ("" if changed else " (no change)")
+            + "; the running daemon deletes older quotes about once an hour (the newest quote of each symbol is always kept)")
+        return 0
+    if cmd == "clear":
+        had = store.get_setting(settings.QUOTES_RETENTION_KEY, None) is not None
+        if had:
+            store.set_setting(settings.QUOTES_RETENTION_KEY, None, actor=ACTOR, reason="quotes-retention clear")
+        out("quotes.retention_days: cleared (every quote is kept)" if had else "quotes.retention_days: was not set")
+        return 0
+    if days is None:                                  # prune
+        out("error: no retention is stored, so nothing is deleted; set one first: datafeeder quotes-retention set DAYS")
+        return 2
+    n = store.prune_quotes((clock.now() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S"))
+    out(f"quotes older than {days} days deleted: {n}")
+    return 0
+
+
 def _interval_arg(text, what):
     if text is None:
         return None
@@ -371,8 +431,9 @@ def _interval_arg(text, what):
         value = float(text)
     except ValueError:
         value = 0
-    if value <= 0:
-        raise lists.ListsError(f"{what} must be a positive number or 'none'")
+    bound = settings.MAX_INTERVAL_S if what == "interval" else settings.MAX_COUNT
+    if not (0 < value <= bound):     # also rejects nan and inf
+        raise lists.ListsError(f"{what} must be a finite positive number (at most {int(bound)}) or 'none'")
     return value
 
 
@@ -757,11 +818,17 @@ def _stop(instance, out):
     if pid is None:
         out("datafeeder is not running")
         return 0
-    os.kill(pid, 15)
+    try:
+        os.kill(pid, 15)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        out(f"error: not allowed to stop pid {pid}")
+        return 1
     deadline = time.time() + STOP_WAIT_S
     while time.time() < deadline:
         if not daemon.pid_alive(pid):
-            instance.pidfile.unlink(missing_ok=True)
+            daemon._release_pidfile_of(instance, pid)
             out("datafeeder stopped")
             return 0
         time.sleep(0.2)
@@ -858,6 +925,16 @@ def build_parser():
     ats = at.add_subparsers(dest="tol_cmd", required=True)
     ats.add_parser("show")
     ats.add_parser("set").add_argument("fraction")
+    mi = fs.add_parser("min-interval", help="least seconds between two requests to one host (example seed until you set one)")
+    mis = mi.add_subparsers(dest="mi_cmd", required=True)
+    mis.add_parser("show")
+    mis.add_parser("set").add_argument("seconds")
+    qr = fs.add_parser("quotes-retention", help="how long stored quotes are kept (no default: nothing is deleted until you set it)")
+    qrs = qr.add_subparsers(dest="qr_cmd", required=True)
+    qrs.add_parser("show")
+    qrs.add_parser("set").add_argument("days")
+    qrs.add_parser("clear", help="keep every quote again")
+    qrs.add_parser("prune", help="delete quotes older than the stored retention now")
     ct = fs.add_parser("contact", help="the address sent in the User-Agent")
     cts = ct.add_subparsers(dest="contact_cmd", required=True)
     cts.add_parser("show")

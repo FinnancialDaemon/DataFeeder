@@ -68,6 +68,8 @@ No parameters (a query string is ignored). Response:
 {"as_of": "...", "provider": "datafeeder", "quality": "n/a", "status": "ready", "providers": 1, "failing": 0}
 ```
 
+If the daemon's scheduler thread has died the route answers `503` with error code `not_ready` instead (the process is up but not collecting).
+
 `providers` = number of providers with a health row (one that has run at least once), `failing` = how many are not ok. No
 symbol, provider name or error text.
 
@@ -273,7 +275,7 @@ Every refusal has the same body, plus `as_of`, `provider`, `quality`:
 ## 7. Rate limits and audit
 
 - Per token: 120 requests per sliding minute; over it, 429 `rate_limited`. Health is not counted. Use the batch route.
-- Per client address: after 10 failed token attempts within a minute, 429 `too_many_failures` until the window passes. A 403 is not a failed attempt.
+- Per client address and presented token (its first 24 characters, which hold the public id, never the secret): after 10 failed verifications within a minute, 429 `too_many_failures` for that token until the window passes. A call with no token is refused with 401 and is not counted, and a wrong token from one client does not block other clients (loopback is one address for all). A 403 is not a failed attempt.
 - Audit: every authenticated call writes a row in `datafeeder-auth.db` (token id, endpoint template such as `GET /v1/bars/{symbol}`, HTTP status). Health calls are not audited. Request logging is disabled so headers never reach a log.
 
 ## 8. Examples

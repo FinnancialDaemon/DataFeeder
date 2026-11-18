@@ -12,6 +12,7 @@ Bars are `{"ts", "open", "high", "low", "close", "volume"}` with `ts` the ISO da
 `{"ts", "source", "price", "bid", "ask", "volume", "prev_close"}`.
 """
 import json
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Protocol
@@ -52,8 +53,11 @@ def parse_cboe_bars(payload: dict, since: str | None = None) -> list[dict]:
             ts = str(row["date"])
             if since and ts < since:
                 continue
-            bars.append({"ts": ts, "open": float(row["open"]), "high": float(row["high"]), "low": float(row["low"]),
-                         "close": float(row["close"]), "volume": float(row.get("volume") or 0)})
+            bar = {"ts": ts, "open": float(row["open"]), "high": float(row["high"]), "low": float(row["low"]),
+                   "close": float(row["close"]), "volume": float(row.get("volume") or 0)}
+            if not good_bar(bar):
+                continue    # NaN/inf, a price at or below 0, high < low: skipped, not trusted
+            bars.append(bar)
         except (KeyError, TypeError, ValueError, AttributeError):
             continue    # a malformed row is skipped, not trusted
     return sorted(bars, key=lambda b: b["ts"])
@@ -62,15 +66,21 @@ def parse_cboe_bars(payload: dict, since: str | None = None) -> list[dict]:
 def parse_cboe_quote(payload: dict) -> dict:
     d = payload.get("data") or {}
     price = d.get("current_price")
-    if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
+    if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
         raise FeedError("quote has no usable price")
     ts = d.get("last_trade_time") or payload.get("timestamp") or ""
     return {"ts": str(ts), "source": "cboe", "price": float(price), "bid": _num(d.get("bid")), "ask": _num(d.get("ask")),
             "volume": _num(d.get("volume")), "prev_close": _num(d.get("prev_day_close"))}
 
 
+def good_bar(b: dict) -> bool:
+    """Finite OHLCV, prices above 0, volume not negative, high >= low (the same test the store applies)."""
+    o, h, l, c, v = (b[k] for k in ("open", "high", "low", "close", "volume"))
+    return all(math.isfinite(x) for x in (o, h, l, c, v)) and min(o, h, l, c) > 0 and v >= 0 and l <= h
+
+
 def _num(value):
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
 def _json(text: str, what: str) -> dict:
@@ -181,14 +191,16 @@ class YahooFrontProvider:
             ts = datetime.fromtimestamp(t, tz).date().isoformat()
             if since and ts < since:
                 continue
-            bars[ts] = {"ts": ts, "open": float(o), "high": float(h), "low": float(l), "close": float(c),
-                        "volume": float(v) if _is_num(v) else 0.0}
+            bar = {"ts": ts, "open": float(o), "high": float(h), "low": float(l), "close": float(c),
+                   "volume": float(v) if _is_num(v) else 0.0}
+            if good_bar(bar):
+                bars[ts] = bar
         return [bars[k] for k in sorted(bars)]
 
     def parse_quote(self, text: str) -> dict:
         meta = self._result(text)["meta"]
         price, when = meta.get("regularMarketPrice"), meta.get("regularMarketTime")
-        if not _is_num(price) or price <= 0 or not _is_num(when):
+        if not _is_num(price) or not math.isfinite(price) or price <= 0 or not _is_num(when) or not math.isfinite(when):
             raise FeedError("quote has no usable price")
         return {"ts": datetime.fromtimestamp(when, timezone.utc).isoformat(timespec="seconds"), "source": self.name,
                 "price": float(price), "bid": None, "ask": None, "volume": _num(meta.get("regularMarketVolume")),

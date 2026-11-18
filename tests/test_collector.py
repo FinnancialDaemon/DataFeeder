@@ -18,7 +18,7 @@ QUOTE = {"timestamp": "2026-01-05 12:00:00", "data": {"current_price": 11.2, "bi
 
 
 def chart(*rows):
-    return {"data": [{"date": d, "open": c - 1, "high": c + 1, "low": c - 2, "close": c, "volume": 100} for d, c in rows]}
+    return {"data": [{"date": d, "open": c * 0.9, "high": c + 1, "low": c * 0.5, "close": c, "volume": 100} for d, c in rows]}
 
 
 class FakeFetcher:
@@ -295,3 +295,25 @@ def test_provider_config_parsing():
     c = ProviderConfig.from_dict({"name": "n", "adapter": "cboe", "interval_s": "60", "backfill_days": 0})
     assert (c.interval_s, c.backfill_days, c.enabled) == (60.0, None, False)
     assert ProviderConfig.from_dict({"name": "n", "adapter": "cboe", "interval_s": 5, "backfill_days": 9, "enabled": True}).backfill_days == 9
+
+
+def test_one_failing_run_does_not_abort_the_rest_of_the_tick(env, monkeypatch):
+    f = FakeFetcher({"AAA": chart(("2026-01-05", 1))}, {"AAA": QUOTE})
+    s = sched(env, [cfg(name="bad"), cfg(name="good")], f)
+    real = s.run_provider
+
+    def run(c, symbols, dedupe=True):
+        if c.name == "bad":
+            raise RuntimeError("boom")
+        return real(c, symbols, dedupe)
+    monkeypatch.setattr(s, "run_provider", run)
+    reports = s.tick()
+    assert reports["bad"].failed and reports["good"].ok
+    assert set(s.tick()) == set(), "the failed one is not re-run every second"
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), 1e12, -1, 0])
+def test_a_corrupt_interval_is_never_due_and_blocks_nothing(env, bad):
+    f = FakeFetcher({"AAA": chart(("2026-01-05", 1))}, {"AAA": QUOTE})
+    s = sched(env, [cfg(name="wedged", interval_s=bad), cfg(name="fine")], f)
+    assert list(s.tick()) == ["fine"]

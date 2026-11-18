@@ -57,6 +57,10 @@ CREATE TABLE IF NOT EXISTS settings_history (
     key {C} NOT NULL, old_value {C}, new_value {C} NOT NULL
 );
 CREATE INDEX IF NOT EXISTS quotes_symbol_ts ON quotes (symbol, ts);
+CREATE TABLE IF NOT EXISTS latest_quote (
+    symbol {C} PRIMARY KEY, ts {C} NOT NULL, source {C} NOT NULL,
+    price DOUBLE PRECISION, bid DOUBLE PRECISION, ask DOUBLE PRECISION, volume DOUBLE PRECISION, prev_close DOUBLE PRECISION
+);
 CREATE TABLE IF NOT EXISTS bars_log (
     seq BIGINT GENERATED ALWAYS AS IDENTITY,
     symbol {C} NOT NULL, timeframe {C} NOT NULL, ts {C} NOT NULL, ingest_time {C} NOT NULL, source {C} NOT NULL,
@@ -313,7 +317,12 @@ class PgDb:
         key = zlib.crc32(self.schema.encode()) - (1 << 31)
         with self:
             self.execute("SELECT pg_advisory_xact_lock(?, ?)", (LOCK_NAMESPACE + 1, key))
+            had_latest = self.execute("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema()"
+                                      " AND table_name = 'latest_quote'").fetchone() is not None
             self.execute(SCHEMA_PG)
+            if not had_latest:                 # migration: an older schema has quotes but no latest_quote table yet
+                from datafeeder.store import LATEST_QUOTE_FILL
+                self.execute(LATEST_QUOTE_FILL)
             row = self.execute("SELECT value FROM datafeeder_meta WHERE key='schema_version'").fetchone()
             if row is None:
                 self.execute("INSERT INTO datafeeder_meta (key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))

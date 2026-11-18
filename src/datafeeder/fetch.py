@@ -5,6 +5,7 @@ decides which hosts may be fetched; nothing is allowed by default), retries with
 no redirect following (a redirect would bypass the allow-list). Ported from the trading system's price providers
 (`trading.feeds.providers`, read-only reference) without the news and filings parts.
 """
+import math
 import os
 import re
 import time
@@ -73,10 +74,16 @@ class HttpFetcher:
     def __init__(self, allowed_domains, *, client: httpx.Client | None = None, contact: str | None = None, sleep=time.sleep,
                  min_interval: float = 0.0):
         self.allowed = frozenset(d.lower() for d in allowed_domains)
+        self._owns_client = client is None
         self.client = client or httpx.Client(timeout=20, follow_redirects=False, headers={"User-Agent": user_agent(contact)})
         self._sleep = sleep
         self._min_interval = min_interval
         self._last: dict[str, float] = {}
+
+    def close(self) -> None:
+        """Close the HTTP client this fetcher created (an injected client belongs to its caller)."""
+        if self._owns_client:
+            self.client.close()
 
     def check_domain(self, url: str) -> None:
         host = (urlsplit(url).hostname or "").lower()
@@ -104,6 +111,8 @@ class HttpFetcher:
                 try:
                     delay = float(r.headers.get("Retry-After", ""))
                 except ValueError:
+                    delay = 2.0 ** attempt
+                if not math.isfinite(delay) or delay < 0:     # nan, inf or negative: use the plain backoff
                     delay = 2.0 ** attempt
                 self._sleep(min(delay, 30.0))
                 continue

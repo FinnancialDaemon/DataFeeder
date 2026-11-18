@@ -118,11 +118,14 @@ def _bars(sym, store, provider, fetcher, start, report, timeframe=TIMEFRAME) -> 
     bars = [b for b in full if b["ts"] >= last]
     # Re-adjustment check: only bars strictly before `last` (the last bar is legitimately revised while the day is
     # open) and only dates the payload also contains. A payload that is only a window has no overlap and is skipped.
-    stored = store.read_bars(sym, timeframe, end=last)
-    stored = [b for b in stored if b["ts"] < last]
-    event = _find_readjustment(stored, {b["ts"]: b for b in full}, settings.adjust_tolerance(store))
+    # Only the dates both sides have can be compared, and only three of them are (oldest, middle, newest), so list the stored
+    # dates (one column, no OHLCV) inside the payload's range and read just those three bars.
+    fetched = {b["ts"]: b for b in full}
+    common = [d for d in store.bar_dates(sym, timeframe, min(fetched, default=last), last) if d in fetched]
+    anchors = store.bars_at(sym, timeframe, {common[0], common[len(common) // 2], common[-1]}) if common else []
+    event = _find_readjustment(anchors, fetched, settings.adjust_tolerance(store))
     if event is not None:
-        oldest = stored[0]["ts"]
+        oldest = store.first_bar_ts(sym, timeframe)
         rewrite = [b for b in full if b["ts"] >= oldest]       # keeps the window the user's backfill chose
         changed = store.apply_adjustment(sym, timeframe, rewrite, provider.name, event)
         report.new_bars += sum(1 for b in bars if b["ts"] > last)

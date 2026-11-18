@@ -16,7 +16,7 @@ pytestmark = pytest.mark.unit
 
 
 def chart(*rows):
-    return {"data": [{"date": d, "open": c - 1, "high": c + 1, "low": c - 2, "close": c, "volume": 100} for d, c in rows]}
+    return {"data": [{"date": d, "open": c * 0.9, "high": c + 1, "low": c * 0.5, "close": c, "volume": 100} for d, c in rows]}
 
 
 QUOTE = {"timestamp": "2026-01-05 12:00:00", "data": {"current_price": 11.2, "bid": 11.1, "ask": 11.3, "volume": 5,
@@ -256,3 +256,20 @@ def test_a_real_pipe_closed_by_head_prints_no_traceback(tmp_path):
     r = subprocess.run(f"{sys.executable} -m datafeeder --home {tmp_path} market holidays examples | head -1",
                        shell=True, env=env, capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout.count("\n") == 1 and "Traceback" not in r.stderr and "BrokenPipe" not in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("bad", ["inf", "nan", "1e12", "-3", "0", "abc"])
+def test_intervals_must_be_finite_positive_and_bounded(inst, bad):
+    code, text = cli(inst, "levels", "add", "lv", "--provider", "cboe", "--kind", "quotes", "--interval", bad)
+    assert code != 0 and "interval" in text
+
+
+@pytest.mark.parametrize("bad", ["inf", "nan", "1e12", "-3", "0"])
+def test_providers_enable_refuses_unusable_intervals(inst, bad):
+    code, text = cli(inst, "providers", "enable", "cboe", "--interval", bad)
+    assert code == 2 and "interval" in text
+    assert stored(inst) == []
+
+
+def test_providers_enable_accepts_a_sane_interval(inst):
+    assert cli(inst, "providers", "enable", "cboe", "--interval", "600")[0] == 0

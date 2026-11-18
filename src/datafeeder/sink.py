@@ -13,11 +13,16 @@ ids, times and symbols only, never outside text.
 How the outbox works (the table `outbox` lives in the same database as the data; store.py queues inside the transaction that
 writes the item, so a fact is never lost and never invented):
 - Nothing is queued while the sink is off.
+- A `bar` fact is queued only when the bar is FINAL: its session has closed on the user's market clock (market.py: zone, close
+  time, early closes; futures use the same clock) at the moment the version is stored. Its `event_time` is that close, not the
+  date's midnight. A bar first stored mid-session (provisional) queues nothing; the later version that is stored after the close
+  queues the fact (once: the receiver also dedupes on `ref`). Revisions after that queue nothing. A bar whose `ts` carries a time
+  (not a plain date) is announced at once with `event_time` = `ts`.
 - The outbox holds at most OUTBOX_CAP rows. Beyond the cap the NEWEST facts are dropped (not queued) and counted in
   `dropped_full`; `datafeeder status` and `sink status` show the count. Nothing is dropped silently and nothing older is lost.
 - The drain loop (a daemon thread) posts the oldest rows in batches of at most BATCH and deletes them only after a 200. A network
-  error, 5xx, 401, 429 or any other failure keeps the rows and backs off (1 s doubling to 300 s). A 4xx refusal of a fact the
-  receiver will never take (403, 422, ...) is bisected down to the one fact, which is deleted and counted in `rejected`, so one bad
+  error, 5xx, 401, 403, 429 or any other failure keeps the rows and backs off (1 s doubling to 300 s). A 4xx refusal of a fact the
+  receiver will never take (400, 413, 422) is bisected down to the one fact, which is deleted and counted in `rejected`, so one bad
   fact cannot block the rest.
 - The drain never holds the store's lock while it talks to the network, so a dead or hanging receiver cannot slow ingestion.
 - The token is read from its file for each request; it is never stored, logged, printed or put in an error. Error text kept in
@@ -147,8 +152,11 @@ def _fact(kind, subject, ref, event_time, payload):
     return {"kind": kind, "subject": subject, "ref": _s(ref), "event_time": when, "payload": {k: _s(v) for k, v in payload.items()}}
 
 
-def bar_fact(symbol, timeframe, ts):
-    return _fact("bar", symbol, f"{timeframe}:{ts}", ts, {"ts": ts, "timeframe": timeframe})
+def bar_fact(symbol, timeframe, ts, event_time=None):
+    """A FINAL bar. `event_time` is when the bar became knowable: the session close of its date (the caller, store.py, works it out
+    from the user's market clock); it defaults to `ts` for a bar whose `ts` already carries a time. A date alone would be midnight
+    UTC, before the bar existed, which a receiver replaying by event_time would read as look-ahead."""
+    return _fact("bar", symbol, f"{timeframe}:{ts}", event_time or ts, {"ts": ts, "timeframe": timeframe})
 
 
 def split_fact(symbol, timeframe, detected_at, ratio):
@@ -236,10 +244,10 @@ class Drainer:
             conn.close()
         if status == 200:
             return "ok", ""
-        if status in (400, 403, 413, 422):
+        if status in (400, 413, 422):
             return "reject", f"http {status}"
-        if status == 401:
-            return "retry", "http 401 (token refused)"
+        if status in (401, 403):      # 403 = the receiver refuses this token/scope: a configuration problem, not a bad fact; keep the rows
+            return "retry", f"http {status} (token refused)"
         return "retry", f"http {status}"
 
     # failure handling

@@ -22,7 +22,7 @@ T0 = datetime(2026, 11, 3, 12, 0, tzinfo=timezone.utc)
 A = {"actor": "t", "reason": "t"}
 QUOTE = {"timestamp": "2026-01-05 12:00:00", "data": {"current_price": 11.2, "bid": 11.1, "ask": 11.3, "volume": 5,
                                                        "prev_day_close": 11, "last_trade_time": "2026-01-05T11:59:00"}}
-CHART = {"data": [{"date": "2026-01-05", "open": 1, "high": 3, "low": 0, "close": 2, "volume": 9}]}
+CHART = {"data": [{"date": "2026-01-05", "open": 1, "high": 3, "low": 0.5, "close": 2, "volume": 9}]}
 
 
 class Fetcher:
@@ -108,7 +108,7 @@ def test_removing_a_member_keeps_the_history_and_a_readd_is_a_new_row(store):
 
 
 def test_removing_a_list_keeps_stored_prices(store):
-    store.append_bars("AAA", "1d", [{"ts": "2026-01-05", "open": 1, "high": 2, "low": 0, "close": 1, "volume": 1}])
+    store.append_bars("AAA", "1d", [{"ts": "2026-01-05", "open": 1, "high": 2, "low": 0.5, "close": 1, "volume": 1}])
     lists.create_list(store, "a", **A)
     lists.add_members(store, "a", ["AAA"], **A)
     lists.remove_list(store, "a", **A)

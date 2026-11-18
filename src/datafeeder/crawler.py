@@ -14,10 +14,14 @@ from datafeeder.collector import Report, collect
 from datafeeder.errors import FeedError
 from datafeeder.lists import legacy_skips
 from datafeeder.providers import make_provider
+from datafeeder import settings as settings_mod
+from datafeeder.settings import valid_interval
 
 BACKOFF_CAP_S = 86400.0      # mechanism limit on retry spacing, not a user preference
 JITTER_FRACTION = 0.1
 RETRY_S = 300.0             # futures: wait before retrying a failed scheduled fetch (mechanism limit)
+STAGGER_S = 2.0             # keys first seen in one tick (a restart) start this far apart instead of all at once (mechanism limit)
+PRUNE_EVERY_S = 3600.0      # how often the stored quotes retention (if the user set one) is applied
 MAX_TRIES = 3               # futures: attempts per scheduled slot
 
 
@@ -36,12 +40,15 @@ class ProviderConfig:
 
 
 class Scheduler:
-    def __init__(self, store, fetcher, clock, providers, watchlist=None, levels=None, futures=None, *, rng=random.random, market=None):
+    def __init__(self, store, fetcher, clock, providers, watchlist=None, levels=None, futures=None, *, rng=random.random, market=None, stagger_s: float = 0.0):
         self.store, self.fetcher, self.clock = store, fetcher, clock
         self._providers, self._watchlist, self._levels, self._rng = providers, watchlist, levels, rng
         self._futures = futures                  # callable (or value): futures.plan(store, now) or None
         self._bars_day: dict[str, str] = {}      # futures bars: the local date they last succeeded for
         self._due: dict[str, object] = {}        # provider -> next due datetime
+        self._stagger_s = stagger_s              # the daemon passes STAGGER_S; 0 (tests, `collect once`) = everything due runs at once
+        self._new_keys = 0                       # keys first seen in this tick (staggered by STAGGER_S each)
+        self._pruned_at = None
         self._failures: dict[str, int] = {}
         self._market = market                    # callable now -> market.Phase, or None (no market schedule: nothing is gated)
         self._last_phase: str | None = None
@@ -94,24 +101,69 @@ class Scheduler:
                 self._due.pop(key, None)
         self._last_phase = phase.name
 
+    def _due_at(self, key: str, now):
+        """When `key` runs next. A key never scheduled yet (the first tick after a restart, or a phase change) starts
+        `stagger_s` after the previous new one, so a restart does not fire every provider and level in the same second."""
+        if key not in self._due:
+            self._due[key] = now + timedelta(seconds=self._new_keys * self._stagger_s)
+            self._new_keys += 1
+        return self._due[key]
+
     def due_levels(self) -> list[dict]:
         now = self.clock.now()
-        return [p for p in self._level_plans() if p["interval_s"] > 0 and self._due.get(f"level:{p['name']}", now) <= now
+        return [p for p in self._level_plans() if valid_interval(p["interval_s"]) and self._due_at(f"level:{p['name']}", now) <= now
                 and self._cadence(f"level:{p['name']}", p["interval_s"], p["kind"] != "bars") is not None]
 
     def due(self) -> list[ProviderConfig]:
         now = self.clock.now()
-        return [c for c in self._configs() if c.enabled and c.interval_s > 0 and self._due.get(c.name, now) <= now
+        return [c for c in self._configs() if c.enabled and valid_interval(c.interval_s) and self._due_at(c.name, now) <= now
                 and self._cadence(c.name, c.interval_s, True) is not None]
 
     def tick(self) -> dict[str, Report]:
         """Run every enabled provider that is due once. Returns a report per provider that ran."""
         self._follow_phase()
+        self._new_keys = 0
         symbols = self._watch()
-        reports = {cfg.name: self.run_provider(cfg, symbols) for cfg in self.due()}
-        reports.update({f"level:{p['name']}": self.run_level(p) for p in self.due_levels()})
-        reports.update(self.run_futures())
+        reports: dict[str, Report] = {}
+        for key, run in self._runs(symbols):
+            try:
+                reports.update(run())
+            except Exception as e:      # one provider, level or the futures pass must never abort the rest of the tick
+                reports[key] = Report(provider=key, symbols_failed=1, errors=[f"internal error ({type(e).__name__})"])
+                try:
+                    self._due[key] = self.clock.now() + timedelta(seconds=RETRY_S)     # do not re-run every second
+                    self.store.record_source_health(key, False, f"internal error ({type(e).__name__})", self.clock.now())
+                except Exception:
+                    pass
+        self._prune_quotes()
         return reports
+
+    def _prune_quotes(self) -> None:
+        """Apply the user's quotes retention, at most once per PRUNE_EVERY_S. With no stored retention nothing is deleted."""
+        now = self.clock.now()
+        if self._pruned_at is not None and (now - self._pruned_at).total_seconds() < PRUNE_EVERY_S:
+            return
+        self._pruned_at = now
+        try:
+            days = settings_mod.quotes_retention_days(self.store)
+            if days is not None:
+                self.store.prune_quotes((now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S"))
+        except Exception as e:      # housekeeping must not stop collection
+            try:
+                self.store.record_source_health("quotes:retention", False, f"{type(e).__name__}", now)
+            except Exception:
+                pass
+
+    def _runs(self, symbols):
+        """(key, callable returning {key: Report}) for everything due. Listing what is due can itself fail on a corrupt setting, so
+        each source of work is guarded on its own."""
+        for build in (lambda: [(c.name, (lambda c=c: {c.name: self.run_provider(c, symbols)})) for c in self.due()],
+                      lambda: [(f"level:{p['name']}", (lambda p=p: {f"level:{p['name']}": self.run_level(p)})) for p in self.due_levels()],
+                      lambda: [("futures:fetch", self.run_futures)]):
+            try:
+                yield from build()
+            except Exception:
+                continue
 
     def _futures_plan(self) -> dict | None:
         try:

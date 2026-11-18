@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 import urllib.request
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -26,6 +26,7 @@ from datafeeder.store import MarketStore
 pytestmark = pytest.mark.unit
 SRC = Path(__file__).resolve().parents[1] / "src" / "datafeeder"
 TOKEN = "dfs_SECRET_TOKEN_VALUE_123"
+LATE = datetime(2026, 2, 1, 15, 0, tzinfo=timezone.utc)      # after every bar date used below: their sessions are closed (final)
 
 
 def bar(ts, close=10.0):
@@ -102,7 +103,7 @@ def token_file(tmp_path):
 
 @pytest.fixture
 def store(make_store, store_kind):
-    return make_store(store_kind, FakeClock())
+    return make_store(store_kind, FakeClock(LATE))
 
 
 def turn_on(store, url, token_file):
@@ -171,7 +172,7 @@ def test_bar_facts_match_the_registry_keys_and_skip_history_and_revisions(store,
     rows = store.outbox_next(100)
     assert len(rows) == 1, "a first backfill announces only its newest bar"
     r = rows[0]
-    assert (r["kind"], r["subject"], r["ref"], r["event_time"]) == ("bar", "AAPL", "1d:2026-01-06", "2026-01-06T00:00:00Z")
+    assert (r["kind"], r["subject"], r["ref"], r["event_time"]) == ("bar", "AAPL", "1d:2026-01-06", "2026-01-06T21:00:00Z")
     assert json.loads(r["payload"]) == {"ts": "2026-01-06", "timeframe": "1d"}
     store.append_bars("AAPL", "1d", [bar("2026-01-06", 11.0)], source="p")        # a revision: no new fact
     store.append_bars("AAPL", "1d", [bar("2026-01-06", 11.0)], source="p")        # an unchanged refetch: none
@@ -404,7 +405,7 @@ def test_cli_set_status_test_off_and_no_secret(inst, token_file, receiver):
     assert code == 0 and "ok" in text and "no event sent" in text and TOKEN not in text
     assert r.gets == [("/v1/health", None)] and r.posts == [], "the test sends one health GET, no token, no event"
     assert "event sink: on" in cli(inst, "status")[1]
-    store = MarketStore(inst.market_db, FakeClock())
+    store = MarketStore(inst.market_db, FakeClock(LATE))
     store.append_bars("AAPL", "1d", [bar("2026-01-02")], source="p")
     store.close()
     code, text = cli(inst, "sink", "off")
@@ -412,7 +413,7 @@ def test_cli_set_status_test_off_and_no_secret(inst, token_file, receiver):
     assert cli(inst, "sink", "test")[0] == 1
     assert "event sink" not in cli(inst, "status")[1]
     assert "1 discarded" not in text and "discarded" in cli(inst, "sink", "off", "--discard")[1]
-    store = MarketStore(inst.market_db, FakeClock())
+    store = MarketStore(inst.market_db, FakeClock(LATE))
     try:
         dump = json.dumps([dict(x) for x in store.db.execute("SELECT * FROM settings_history")])
         assert TOKEN not in dump
@@ -434,7 +435,7 @@ def test_cli_refuses_bad_url_and_bad_token_file(inst, token_file, tmp_path):
 # ---- the daemon drains --------------------------------------------------------------------------------------------------
 def test_the_daemon_delivers_queued_facts_and_stops_cleanly(inst, token_file, receiver):
     r = receiver()
-    store = MarketStore(inst.market_db, FakeClock())
+    store = MarketStore(inst.market_db, FakeClock(LATE))
     turn_on(store, r.url, token_file)
     store.append_bars("AAPL", "1d", [bar("2026-01-02")], source="p")
     store.close()
@@ -500,7 +501,7 @@ def test_end_to_end_against_the_real_eventhub(inst, tmp_path):
                 time.sleep(0.1)
         assert cli(inst, "sink", "set", "--url", url, "--token-file", str(pub))[0] == 0
         assert cli(inst, "sink", "test")[0] == 0
-        store = MarketStore(inst.market_db, FakeClock())
+        store = MarketStore(inst.market_db, FakeClock(LATE))
         store.append_bars("AAPL", "1d", [bar("2026-01-02")], source="p")
         store.append_bars("AAPL", "1d", [bar("2026-01-05")], source="p")
         store.append_bars("MSFT", "1d", [bar("2026-01-02")], source="p")          # not watched: hub counts it unwatched
@@ -525,3 +526,56 @@ def test_end_to_end_against_the_real_eventhub(inst, tmp_path):
     finally:
         proc.terminate()
         proc.wait(10)
+
+
+# ---- provisional bars: no fact until the session has closed; event_time is the close ----------------------------------
+def test_a_provisional_bar_queues_nothing_until_final_and_event_time_is_the_close(make_store, store_kind, token_file):
+    clock = FakeClock(datetime(2026, 1, 5, 14, 30, tzinfo=timezone.utc))       # Monday, mid-session (NYSE closes 21:00Z)
+    store = make_store(store_kind, clock)
+    turn_on(store, "http://127.0.0.1:1/v1", token_file)
+    store.append_bars("AAPL", "1d", [bar("2026-01-05", 10.0)], source="p")
+    assert store.sink_status()["queued"] == 0, "a bar captured mid-session is provisional"
+    store.append_bars("AAPL", "1d", [bar("2026-01-05", 10.5)], source="p")     # revised, still mid-session
+    assert store.sink_status()["queued"] == 0
+    clock.advance(hours=7)                                                      # 21:30Z, after the close
+    store.append_bars("AAPL", "1d", [bar("2026-01-05", 10.7)], source="p")     # the final version
+    rows = store.outbox_next(10)
+    assert [(r["ref"], r["event_time"]) for r in rows] == [("1d:2026-01-05", "2026-01-05T21:00:00Z")]
+    store.append_bars("AAPL", "1d", [bar("2026-01-05", 10.8)], source="p")     # a later revision: no second fact
+    assert store.sink_status()["queued"] == 1
+
+
+def test_a_provisional_bar_refetched_unchanged_after_the_close_is_announced(make_store, store_kind, token_file):
+    clock = FakeClock(datetime(2026, 1, 5, 14, 30, tzinfo=utc_tz()))
+    store = make_store(store_kind, clock)
+    turn_on(store, "http://127.0.0.1:1/v1", token_file)
+    store.append_bars("AAPL", "1d", [bar("2026-01-02"), bar("2026-01-05")], source="p")
+    assert [r["ref"] for r in store.outbox_next(10)] == ["1d:2026-01-02"], "the first backfill announces its newest FINAL bar"
+    clock.advance(hours=7)
+    store.append_bars("AAPL", "1d", [bar("2026-01-05")], source="p")           # same values as the provisional version
+    assert [r["ref"] for r in store.outbox_next(10)] == ["1d:2026-01-02", "1d:2026-01-05"]
+
+
+def test_an_early_close_sets_the_event_time(make_store, store_kind, token_file):
+    clock = FakeClock(datetime(2026, 12, 26, 12, 0, tzinfo=utc_tz()))
+    store = make_store(store_kind, clock)
+    turn_on(store, "http://127.0.0.1:1/v1", token_file)
+    store.append_bars("AAPL", "1d", [bar("2026-12-24")], source="p")           # Christmas Eve: example early close 13:00 New York
+    assert store.outbox_next(10)[0]["event_time"] == "2026-12-24T18:00:00Z"
+
+
+def utc_tz():
+    return timezone.utc
+
+
+def test_the_403_from_the_receiver_keeps_the_rows(store, token_file, receiver):
+    r = receiver(lambda b: (403, 0))
+    turn_on(store, r.url, token_file)
+    store.append_bars("AAPL", "1d", [bar("2026-01-02")], source="p")
+    d = sink.Drainer(store, store.clock, rng=lambda: 0)
+    d.step()
+    st = store.sink_status()
+    assert st["queued"] == 1 and st["rejected"] == 0 and "403" in st["last_error"]
+    r.behave = lambda b: (200, 0)
+    drain_all(store)
+    assert store.sink_status()["queued"] == 0 and store.sink_status()["delivered"] == 1

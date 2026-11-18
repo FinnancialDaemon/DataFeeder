@@ -76,6 +76,9 @@ class Response:
     headers: dict = field(default_factory=dict)
 
 
+MAX_WINDOW_KEYS = 4096      # mechanism bound on remembered throttle keys
+
+
 class _Window:
     """Counts events per key inside a sliding window, on the injected clock."""
 
@@ -93,12 +96,20 @@ class _Window:
 
     def count(self, key) -> int:
         with self._lock:
-            return len(self._trim(key))
+            if key not in self._hits:
+                return 0
+            hits = self._trim(key)
+            if not hits:
+                del self._hits[key]
+            return len(hits)
 
     def add(self, key) -> int:
         with self._lock:
             hits = self._trim(key)
             hits.append(self.clock.now())
+            if len(self._hits) > MAX_WINDOW_KEYS:      # keys never repeat for random tokens: forget the expired ones
+                for k in [k for k in self._hits if k != key and not self._trim(k)]:
+                    del self._hits[k]
             return len(hits)
 
 
@@ -110,6 +121,7 @@ class FeederContext:
     clock: Clock
     rate_per_minute: int = RATE_PER_MINUTE
     failures_per_minute: int = FAILURES_PER_MINUTE
+    ready: object = None          # optional callable() -> bool: False when the scheduler thread died (the daemon sets it)
 
 
 @dataclass(frozen=True)
@@ -213,7 +225,7 @@ def _bar_args(query) -> dict:
     limit = None
     if "limit" in query:
         raw = query["limit"]
-        if not raw.isdigit() or not 1 <= int(raw) <= MAX_LIMIT:
+        if not (raw.isascii() and raw.isdecimal()) or not 1 <= int(raw) <= MAX_LIMIT:
             _fail(422, "invalid_field", f"limit must be a whole number from 1 to {MAX_LIMIT}", RULE)
         limit = int(raw)
     return {"timeframe": timeframe, "start": start, "end": end, "limit": limit, "asof": _asof(query)}
@@ -286,15 +298,17 @@ class FeederApp:
         if route.scope is None:
             return self._call(route, params, query)
         token = self._bearer(headers)
-        if self._failures.count(client) >= self.ctx.failures_per_minute:
-            _fail(429, "too_many_failures", "too many failed attempts from this address; wait a minute",
-                  "datafeeder tokens")
-        if token is None:
-            self._failures.add(client)
+        if token is None:      # a call with no token is not a guess at a secret: refused, never counted, never throttled
             _fail(401, "unauthenticated", "a bearer token is required", "datafeeder tokens")
+        # The throttle counts failed verifications per (address, presented token prefix), so on loopback one client with a wrong
+        # token cannot lock out the others (they present other tokens). The prefix holds the public id, never the secret.
+        key = f"{client}|{token[:24]}"
+        if self._failures.count(key) >= self.ctx.failures_per_minute:
+            _fail(429, "too_many_failures", "too many failed attempts with this token; wait a minute",
+                  "datafeeder tokens")
         store = AuthStore(self.ctx.auth_db, self.ctx.clock)
         try:
-            info = self._verify(store, token, route, client)
+            info = self._verify(store, token, route, key)
             status = 500
             try:
                 if self._rate.add(info.id) > self.ctx.rate_per_minute:
@@ -380,6 +394,8 @@ class FeederApp:
 
     def _h_health(self, params, query):
         """Public liveness: no symbol, no provider name, no error text."""
+        if self.ctx.ready is not None and not self.ctx.ready():
+            _fail(503, "not_ready", "the scheduler is not running", "datafeeder liveness")
         rows = self.ctx.store.source_health()
         failing = sum(1 for r in rows if not r.get("ok", True))
         return {"status": "ready", "providers": len(rows), "failing": failing}
@@ -435,7 +451,7 @@ class FeederApp:
         limit = None
         if "limit" in query:
             raw = query["limit"]
-            if not raw.isdigit() or not 1 <= int(raw) <= MAX_LIMIT:
+            if not (raw.isascii() and raw.isdecimal()) or not 1 <= int(raw) <= MAX_LIMIT:
                 _fail(422, "invalid_field", f"limit must be a whole number from 1 to {MAX_LIMIT}", RULE)
             limit = int(raw)
         rows = self.ctx.store.read_adjustments(symbol, limit)

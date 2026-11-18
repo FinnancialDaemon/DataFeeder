@@ -155,7 +155,9 @@ def test_a_second_daemon_on_a_taken_port_exits_1(inst):
 
 def test_pidfile_guard_refuses_a_second_daemon_and_removes_a_stale_file(inst):
     inst.run_dir.mkdir(parents=True)
-    sleeper = subprocess.Popen(["sleep", "30"])
+    script = inst.home / "datafeeder"                     # a process whose command line names datafeeder
+    script.write_text("import time\ntime.sleep(30)\n")
+    sleeper = subprocess.Popen([sys.executable, str(script)])
     try:
         inst.pidfile.write_text(str(sleeper.pid))
         lines = []

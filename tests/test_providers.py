@@ -194,7 +194,7 @@ def _chart(name="E-Mini S&P 500 Dec 26", **meta):
                  "gmtoffset": -18000, "regularMarketPrice": 7430.75, "regularMarketTime": 1794190252,
                  "regularMarketVolume": 78824, "chartPreviousClose": 7402.0, **meta},
         "timestamp": stamps,
-        "indicators": {"quote": [{"open": [1, 2, None, 4, 5], "high": [2, 3, None, 5, 6], "low": [0, 1, None, 3, 4],
+        "indicators": {"quote": [{"open": [1, 2, None, 4, 5], "high": [2, 3, None, 5, 6], "low": [0.5, 1, None, 3, 4],
                                   "close": [1.5, 2.5, None, 4.5, 5.5], "volume": [10, 20, None, 40, 50]}]}}]}})
 
 
@@ -242,3 +242,41 @@ def test_yahoo_quote_and_input_checks():
 def test_yahoo_is_a_futures_adapter_and_roots_are_listed():
     assert YahooFrontProvider.futures is True
     assert {"ES", "NQ", "YM", "NIY", "NKD"} <= set(providers.YAHOO_ROOTS)
+
+
+def test_bad_ohlc_rows_are_dropped_by_the_parser_and_the_store(tmp_path):
+    from datafeeder.clock import FakeClock
+    from datafeeder.store import MarketStore
+    nan, inf = float("nan"), float("inf")
+    good = {"date": "2026-01-02", "open": 10, "high": 11, "low": 9, "close": 10.5, "volume": 100}
+    rows = [good,
+            {**good, "date": "2026-01-05", "close": nan}, {**good, "date": "2026-01-06", "high": inf},
+            {**good, "date": "2026-01-07", "close": 0}, {**good, "date": "2026-01-08", "low": -1},
+            {**good, "date": "2026-01-09", "high": 8, "low": 9}, {**good, "date": "2026-01-12", "volume": -5},
+            {**good, "date": "2026-01-13", "volume": nan}]
+    bars = parse_cboe_bars({"data": rows})
+    assert [b["ts"] for b in bars] == ["2026-01-02"]
+    store = MarketStore(tmp_path / "m.db", FakeClock())
+    try:
+        bad = [{"ts": "2026-01-05", "open": 1.0, "high": 2.0, "low": 1.0, "close": nan, "volume": 1.0},
+               {"ts": "2026-01-06", "open": 1.0, "high": 1.0, "low": 2.0, "close": 1.0, "volume": 1.0},
+               {"ts": "2026-01-07", "open": 1.0, "high": 2.0, "low": 1.0, "close": 1.5, "volume": 1.0}]
+        store.append_bars("X", "1d", bad)          # no IntegrityError on the NaN row; the others are judged one by one
+        assert [b["ts"] for b in store.read_bars("X")] == ["2026-01-07"]
+    finally:
+        store.close()
+
+
+def test_yahoo_bars_and_quotes_reject_non_finite_values():
+    import math
+    from datafeeder.providers import good_bar, parse_cboe_quote
+    assert good_bar({"open": 1.0, "high": 2.0, "low": 1.0, "close": 1.5, "volume": 0.0})
+    assert not good_bar({"open": 1.0, "high": 2.0, "low": 1.0, "close": math.nan, "volume": 0.0})
+    with pytest.raises(FeedError):
+        parse_cboe_quote({"data": {"current_price": float("nan")}})
+
+
+def test_nan_aware_equality_so_a_stored_nan_is_not_a_revision():
+    from datafeeder.store import _same
+    nan = float("nan")
+    assert _same((1.0, nan), (1.0, nan)) and not _same((1.0, nan), (1.0, 2.0)) and not _same((1.0,), (1.0, 2.0))

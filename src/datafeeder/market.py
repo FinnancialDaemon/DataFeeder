@@ -220,6 +220,20 @@ def holidays_stored(store) -> bool:
     return isinstance(store.get_setting(HOLIDAYS_KEY, None), list)
 
 
+def session_close(store, day: str) -> datetime | None:
+    """UTC instant at which the session of local date `day` (YYYY-MM-DD) closes on the user's stored clock (an early close when the
+    day is a stored early-close holiday). None when `day` is not a plain date."""
+    if not isinstance(day, str) or not DATE_RE.match(day):
+        return None
+    try:
+        d = date.fromisoformat(day)
+    except ValueError:
+        return None
+    clock = stored_clock(store)
+    h = next((x for x in stored_holidays(store) if x.day == day), None)
+    return _at(d, h.close if h is not None and h.kind == "early" else clock.close, _zone(clock.tz))
+
+
 def stored_holidays(store) -> list[Holiday]:
     """The stored list, or the labelled example list until the user stores one. Bad rows are skipped, never fatal."""
     raw = store.get_setting(HOLIDAYS_KEY, None)

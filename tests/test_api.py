@@ -95,10 +95,17 @@ def test_failed_token_attempts_are_throttled_per_address(env):
     for _ in range(df_api.FAILURES_PER_MINUTE):
         assert env.get("/v1/symbols", who="bad.token")[0] == 401
     assert env.get("/v1/symbols", who="bad.token")[0] == 429
-    status, body = env.get("/v1/symbols")
-    assert status == 429 and body["code"] == "too_many_failures"                # the address is blocked for the window ...
+    status, body = env.get("/v1/symbols", who="bad.token")
+    assert status == 429 and body["code"] == "too_many_failures"                # that token is blocked for the window ...
+    assert env.get("/v1/symbols")[0] == 200                                     # ... but a good client on the same address is not
     env.clock.advance(seconds=61)
-    assert env.get("/v1/symbols")[0] == 200                                     # ... and only for the window
+    assert env.get("/v1/symbols", who="bad.token")[0] == 401                    # ... and only for the window
+
+
+def test_calls_without_a_token_are_never_counted_or_throttled(env):
+    for _ in range(df_api.FAILURES_PER_MINUTE * 3):
+        assert env.get("/v1/symbols", who=None)[0] == 401
+    assert env.get("/v1/symbols")[0] == 200
 
 
 def test_rate_limit_per_token(env):
