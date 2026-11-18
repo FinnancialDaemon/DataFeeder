@@ -69,7 +69,7 @@ def parse_cboe_quote(payload: dict) -> dict:
     if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
         raise FeedError("quote has no usable price")
     ts = d.get("last_trade_time") or payload.get("timestamp") or ""
-    return {"ts": str(ts), "source": "cboe", "price": float(price), "bid": _num(d.get("bid")), "ask": _num(d.get("ask")),
+    return {"ts": str(ts), "source": "cboe", "price": float(price), "bid": _pos(d.get("bid")), "ask": _pos(d.get("ask")),
             "volume": _num(d.get("volume")), "prev_close": _num(d.get("prev_day_close"))}
 
 
@@ -83,6 +83,12 @@ def _num(value):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
+def _pos(value):
+    """A bid or ask only when above 0: indices (`_VIX`) report 0.0 for both, which means no market, not a price."""
+    n = _num(value)
+    return n if n is not None and n > 0 else None
+
+
 def _json(text: str, what: str) -> dict:
     try:
         payload = json.loads(text)
@@ -94,6 +100,8 @@ def _json(text: str, what: str) -> dict:
 
 
 class CboeProvider:
+    """Stocks, ETFs and Cboe indices. An index symbol is written `_VIX` (the CDN path); its bars have volume 0 (kept) and
+    its quote has no bid/ask (None). Data is delayed either way. USTECH and NDX do not exist on Cboe: no mapping."""
     name = "cboe"
     quality = "delayed"
     timeframes = ("1d",)

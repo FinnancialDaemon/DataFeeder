@@ -16,7 +16,9 @@ import httpx
 
 from datafeeder.errors import FeedError
 
-SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
+# A stock/ETF symbol, or a Cboe INDEX symbol: "_" + 1-6 uppercase letters (`_VIX`; Cboe's CDN serves indices under the
+# underscore path and answers 403 for the plain name). Nothing else gets the underscore (`_`, `__X`, digits, dots refused).
+SYMBOL_RE = re.compile(r"^(?:[A-Z][A-Z0-9.-]{0,9}|_[A-Z]{1,6})\Z")
 # The contact is the user's own address, stored in market.db (`datafeeder contact set EMAIL`); the env var
 # DATAFEEDER_CONTACT only overrides it. Some data hosts refuse agents without a contact; the placeholder is only the
 # fallback while nothing is set (`datafeeder status` warns about that).

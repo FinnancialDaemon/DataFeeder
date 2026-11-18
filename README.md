@@ -29,6 +29,7 @@ Or by hand with the CLI (`.venv/bin/datafeeder`):
     datafeeder domains allow cdn-api.cboe.com          # you decide which hosts may be fetched
     datafeeder providers enable cboe --interval 3600 --backfill-days 400
     datafeeder watch add NVDA SOXX                     # the symbols to collect
+    datafeeder watch add _VIX                          # Cboe index: leading underscore + 1-6 letters (delayed; volume 0)
     datafeeder collect once                            # fetch now and print the report
     datafeeder collect backfill --days 3650 NVDA       # add OLDER bars to a symbol already stored (revises nothing; refuses a split re-adjustment)
     datafeeder bars NVDA --limit 5 ; datafeeder symbols ; datafeeder quote NVDA

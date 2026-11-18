@@ -273,3 +273,10 @@ def test_providers_enable_refuses_unusable_intervals(inst, bad):
 
 def test_providers_enable_accepts_a_sane_interval(inst):
     assert cli(inst, "providers", "enable", "cboe", "--interval", "600")[0] == 0
+
+
+def test_watch_accepts_cboe_index_symbols(inst):
+    assert cli(inst, "watch", "add", "_vix", "NVDA")[0] == 0
+    assert stored(inst, settings.stored_watch) == ["NVDA", "_VIX"]
+    for bad in ("_", "__X", "_VIX/x", "_ABCDEFG"):
+        assert cli(inst, "watch", "add", bad)[0] == 2, bad

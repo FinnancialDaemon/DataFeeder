@@ -180,7 +180,7 @@ def _symbol(value: str) -> str:
     if future is not None:
         return future
     if not SYMBOL_RE.match(symbol):
-        _fail(422, "invalid_field", "symbol must be 1-10 characters: a letter, then letters, digits, '.' or '-' "
+        _fail(422, "invalid_field", "symbol must be 1-10 characters: a letter, then letters, digits, '.' or '-', or a Cboe index: '_' and 1-6 letters (_VIX) "
               "(or a futures symbol: ROOT:FUT:YYYY-MM or ROOT:FUT:front)", RULE)
     return symbol
 

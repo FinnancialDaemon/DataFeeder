@@ -49,7 +49,7 @@ Tokens from another system (`nf_...` NewsFeeder, `tk_...` trading) are not recog
 - Only GET. Any other method on a known path: **405** `method_not_allowed` with `Allow: GET`. Unknown path: **404** `not_found`.
 - A request body is never used. Declared `Content-Length` over 4096 bytes: **413**; a bad one: **400** (HTTP layer only).
 - Unknown query parameters are refused: **422** `unknown_parameter` (routes with no parameters refuse any).
-- Symbols: trimmed, upper-cased, must match `^[A-Z][A-Z0-9.-]{0,9}$` (stock symbols, unchanged), else **422** `invalid_field`. (Lower case in the request is accepted and normalised.)
+- Symbols: trimmed, upper-cased, must match `^[A-Z][A-Z0-9.-]{0,9}$` (stock symbols, unchanged) or be a Cboe INDEX symbol `^_[A-Z]{1,6}$` (`_VIX`; a leading underscore and 1-6 letters, nothing else: `_`, `__X`, digits, dots and longer names stay refused), else **422** `invalid_field`. (Lower case in the request is accepted and normalised.)
   Futures symbols are the other accepted form: `ROOT:FUT:YYYY-MM` (a raw contract, e.g. `ES:FUT:2026-12`) and `ROOT:FUT:front` (an alias, see
   `GET /v1/bars/{symbol}`); root 1-6 characters (letter, then letters or digits), month 01-12. The colons may be sent percent-encoded (`%3A`; the MCP tools do).
 - Dates (`start`, `end`): exactly `YYYY-MM-DD` and a real calendar date; both inclusive; `start` after `end` is 422.

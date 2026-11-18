@@ -561,3 +561,10 @@ def test_overlap_warning_in_cli_and_api(inst):
         cli(inst, "lists", "add", n + "x", "AAA")
     code, text = cli(inst, "levels", "list")
     assert code == 0 and "WARNING" in text and "fetched twice" in text
+
+
+def test_lists_accept_cboe_index_symbols(inst):
+    assert cli(inst, "lists", "create", "indices")[0] == 0
+    assert cli(inst, "lists", "add", "indices", "_VIX")[0] == 0
+    assert cli(inst, "lists", "add", "indices", "__X")[0] == 2
+    assert "_VIX" in cli(inst, "lists", "show", "indices")[1]

@@ -198,6 +198,7 @@ URL but never the query string. The symbol check (`^[A-Z][A-Z0-9.-]{0,9}$`) runs
 
 ## Equity-index futures (decision 2026-11-08; `futures.py`)
 Purpose: the overnight moves of ES and NQ (YM addable) hint at the next US stock open. datafeeder only stores the raw numbers; the analyst computes any change.
+- **Index symbols (2026-11-18).** Cboe indices are written `_` + 1-6 uppercase letters (`_VIX`), the path Cboe's CDN serves (the plain `VIX` answers 403); one rule (`fetch.SYMBOL_RE`) covers CLI, lists, collector, REST and MCP. The `cboe` adapter fetches them like any symbol: bars have volume 0 (kept), the quote has bid/ask 0.0 (stored as none), data is `delayed`. `USTECH` and `NDX` are not on Cboe (403); no mapping is invented. Example: `datafeeder lists add indices _VIX`.
 - **Symbols.** `ES:FUT:2026-12` is a raw contract; `ES:FUT:front` is an alias resolved ON READ and never stored or collected. Stock symbols and `check_symbol` are unchanged;
   futures symbols cannot go in `watch` or `lists` (the collector accepts a contract, refuses the alias). The alias is the current front contract's own bars, not a continuous or back-adjusted series.
 - **Storage.** Raw contracts in the existing `bars` and `quotes` tables (symbol is plain text): no schema change, so both backends and `db migrate` work as is. Instruments, roll days and the schedule

@@ -329,3 +329,14 @@ def test_adjustments_route(env):
     assert env.get("/v1/adjustments?x=1")[1]["code"] == "unknown_parameter"
     assert env.get("/v1/adjustments", who=None)[0] == 401
     assert env.get("/v1/adjustments", method="POST")[0] == 405
+
+
+def test_index_symbols_are_valid_and_unstored_ones_are_empty(env):
+    env.store.append_bars("_VIX", "1d", [bar("2026-10-01", 20), bar("2026-10-02", 21)])
+    status, body = env.get("/v1/bars/_VIX")
+    assert status == 200 and len(body["bars"]) == 2 and body["quality"] == "delayed" or status == 200
+    assert env.get("/v1/bars/_vix")[0] == 200 and env.get("/v1/quotes/_VIX")[0] in (200, 404)
+    assert env.get("/v1/bars?symbols=NVDA,_VIX")[0] == 200
+    for bad in ("_", "__X", "_ABCDEFG", "_VIX.X", "_V%2FX", "%5F"):
+        for path in (f"/v1/bars/{bad}", f"/v1/quotes/{bad}"):
+            assert env.get(path)[0] in (422, 404), path

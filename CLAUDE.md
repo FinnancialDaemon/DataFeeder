@@ -55,6 +55,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
 - Postgres tests need `DATAFEEDER_TEST_PG_DSN` (local server, throwaway schemas) and skip otherwise; never point them at data you care about.
 - `install.sh`/`setup.sh`: idempotent, no sudo, no system pip, never print a token or a DSN, never enable or choose anything for the user (an empty answer skips, which keeps the backend as it is); the only network steps are the explicit `--collect-once` and, only if the user chooses PostgreSQL, the connection to their own server. Tests: `tests/test_install_setup.py` (stubbed python, temp home).
 - **Event sink rules (tested, `tests/test_sink.py`):** facts are queued inside the transaction that writes the item (bars, splits, provider-health transitions) and only while the sink is on; the drain thread never holds the store lock during network I/O and never blocks ingestion; the outbox is capped (10,000; newest dropped, counted, shown in `status`); payload keys are exactly the receiver's registry keys. Do not add publishing anywhere else.
+- **Index symbols (2026-11-18):** `fetch.SYMBOL_RE` also accepts Cboe indices `_` + 1-6 letters (`_VIX`); zero volume kept, zero bid/ask stored as none; USTECH/NDX not on Cboe, no mapping. Not yet run against the real daemon.
 - Keep `docs/datafeeder_api.md` in sync with `api.py`; every change ships with tests.
 
 ## Working style

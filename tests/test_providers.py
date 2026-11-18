@@ -280,3 +280,42 @@ def test_nan_aware_equality_so_a_stored_nan_is_not_a_revision():
     from datafeeder.store import _same
     nan = float("nan")
     assert _same((1.0, nan), (1.0, nan)) and not _same((1.0, nan), (1.0, 2.0)) and not _same((1.0,), (1.0, 2.0))
+
+
+# ---- Cboe INDEX symbols (`_VIX`): same adapter, a leading underscore; shapes checked live 2026-11-18 (one read-only GET) ----
+INDEX_CHART = {"timestamp": "2026-11-18 20:09:31", "data": [
+    {"date": "1990-01-02", "volume": "0.0", "open": "17.240000", "high": "17.240000", "low": "17.240000", "close": "17.240000"},
+    {"date": "1990-01-03", "volume": "0.0", "open": "18.190000", "high": "18.190000", "low": "18.190000", "close": "18.190000"}]}
+INDEX_QUOTE = {"timestamp": "2026-11-18 20:31:39", "data": {
+    "symbol": "^VIX", "security_type": "index", "current_price": 24.54, "bid": 0.0, "ask": 0.0, "bid_size": 0, "ask_size": 0,
+    "prev_day_close": 25.46, "volume": 0, "last_trade_time": "2026-11-18T15:16:31"}, "symbol": "_VIX"}
+
+
+@pytest.mark.parametrize("good,norm", [("_VIX", "_VIX"), ("_vix", "_VIX"), ("_A", "_A"), ("_ABCDEF", "_ABCDEF")])
+def test_index_symbols_are_accepted(good, norm):
+    assert check_symbol(good) == norm
+
+
+@pytest.mark.parametrize("bad", ["_", "__X", "_VIX/../x", "_VIX.X", "_V-IX", "_ABCDEFG", "_1VIX", "_VIX1", "_VIX3M", "VIX_", "_ VIX", "%5FVIX"])
+def test_index_rule_does_not_loosen_anything_else(bad):
+    with pytest.raises(FeedError):
+        check_symbol(bad)
+
+
+def test_cboe_index_requests_use_the_underscore_path():
+    p = CboeProvider()
+    assert p.bars_request("_VIX").url == "https://cdn-api.cboe.com/api/global/delayed_quotes/charts/historical/_VIX.json"
+    assert p.quote_request("_vix").url == "https://cdn-api.cboe.com/api/global/delayed_quotes/quotes/_VIX.json"
+
+
+def test_cboe_index_bars_with_zero_volume_are_kept():
+    bars = CboeProvider().parse_bars(json.dumps(INDEX_CHART))
+    assert [b["ts"] for b in bars] == ["1990-01-02", "1990-01-03"] and all(b["volume"] == 0.0 for b in bars)
+    assert bars[0]["close"] == 17.24
+
+
+def test_cboe_index_quote_has_no_fake_bid_ask():
+    q = CboeProvider().parse_quote(json.dumps(INDEX_QUOTE))
+    assert q["price"] == 24.54 and q["prev_close"] == 25.46 and q["volume"] == 0.0
+    assert q["bid"] is None and q["ask"] is None          # a zero bid/ask is "no market", never a price
+    assert CboeProvider.quality == "delayed"
