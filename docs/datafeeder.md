@@ -142,6 +142,18 @@ URL but never the query string. The symbol check (`^[A-Z][A-Z0-9.-]{0,9}$`) runs
   from the **last stored bar's date inclusive**, so a bar captured mid-session is fetched again and revised by the final
   numbers. (The old code fetched strictly after the last bar and never revised it; this is a deliberate change.) Older
   bars are never rewritten. The report counts new bars, revised bars and quotes.
+- **Backward backfill (2026-11-18; `collector.backfill`, `MarketStore.prepend_bars`, `datafeeder collect backfill [--days N] [--provider NAME] SYMBOL...`).**
+  A symbol is backfilled only on its first run, so a symbol first collected with a short window keeps it. `collect backfill`
+  extends history BACKWARDS for symbols that already have bars: it fetches the provider's history and inserts only bars with
+  `ts` strictly older than the earliest stored bar. It never revises, overwrites or deletes a stored bar and never fetches or
+  writes quotes. New bars go to `bars_log` with `ingest_time` = now (they were not known earlier, so an as-of read before the
+  run does not see them) and `source` = the provider (quality as the provider states). No event is queued for the sink
+  (backfilled history is not news). `--days N` limits how far back from today (default: all the provider returns).
+  **Refused per symbol, nothing written:** no stored bars (use `collect once`); the payload does not overlap the stored bars
+  (nothing to verify against); or ANY overlapping close differs from the stored one by more than `bars.adjust_tolerance` (the
+  provider re-adjusted, e.g. a split: reviewing it is the user's call, the command never rewrites). The provider is the
+  single enabled one or `--provider NAME`; the domain allow-list and `fetch.min_interval` apply; exit 1 when any symbol failed
+  or was refused, 2 on a usage error. Works on both backends (shared tests).
 - One failing symbol, or one failing step of a symbol, never stops the run; errors are listed in the report. Unexpected
   exception types are isolated too.
 - The scheduler lives in the daemon. Each tick (1 s) re-reads providers, watchlist, domains and contact from `market.db`, so

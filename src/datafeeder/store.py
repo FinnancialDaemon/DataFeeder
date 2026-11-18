@@ -277,6 +277,25 @@ class MarketStore:
         self.db.executemany(
             "INSERT OR REPLACE INTO bars (symbol, timeframe, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)", rows)
 
+    def prepend_bars(self, symbol: str, timeframe: str, bars: list[dict], source: str = "unknown") -> int:
+        """Add history BEHIND the earliest stored bar: only bars with ts strictly older than it are written; every other bar
+        given is dropped, so a stored bar is never replaced or revised. A symbol with no stored bars gets nothing (a first
+        backfill is `append_bars`). Each new bar is logged in `bars_log` with ingest_time = now (it was not known earlier).
+        No event is queued: backfilled history is not news. Returns the number of bars added."""
+        rows = self._rows(symbol, timeframe, bars)
+        stamp = fmt_time(self.clock.now())
+        with self._lock, self.db:
+            first = self.db.execute("SELECT MIN(ts) AS ts FROM bars WHERE symbol=? AND timeframe=?", (symbol, timeframe)).fetchone()["ts"]
+            if first is None:
+                return 0
+            rows = [r for r in rows if r[2] < first]
+            if rows:
+                self._upsert_bars(rows)
+                self.db.executemany(
+                    "INSERT INTO bars_log (symbol, timeframe, ts, ingest_time, source, open, high, low, close, volume)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)", [(*r[:3], stamp, source, *r[3:]) for r in rows])
+        return len(rows)
+
     def apply_adjustment(self, symbol: str, timeframe: str, bars: list[dict], source: str, event: dict) -> int:
         """One transaction: rewrite `bars` (the provider's re-adjusted history) and record the event (anchor_ts,
         old_close, new_close, ratio, tolerance). Every changed bar is appended to `bars_log`, so the old and the new

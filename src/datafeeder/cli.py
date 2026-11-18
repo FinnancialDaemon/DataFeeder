@@ -19,6 +19,7 @@
     quotes-retention show|set DAYS|clear|prune       (no default: nothing is deleted until you set it)
     contact show|set EMAIL                           (sent in the User-Agent)
     collect once [SYMBOL...] [--level NAME]          (every enabled provider and level now; the daemon does this on a schedule)
+    collect backfill [--days N] [--provider NAME] SYMBOL...   (add OLDER bars to symbols already stored; refuses a re-adjusted history)
     bars SYMBOL [--start D] [--end D] [--limit N]    stored daily bars
     symbols                                          what is stored, per symbol
     quote SYMBOL                                     the last stored quote
@@ -658,8 +659,51 @@ def _show_schedule(s, out):
 
 
 # ---- collect, read, status ---------------------------------------------------------------------------------------
+def _backfill(args, store, clock, fetcher, out):
+    """`collect backfill [--days N] [--provider NAME] SYMBOL...`: extend stored history backwards (collector.backfill)."""
+    from datafeeder.collector import backfill
+    if args.days is not None and args.days <= 0:
+        out("error: --days must be a positive number of days")
+        return 2
+    enabled = [p for p in settings.stored_providers(store) if p.get("enabled")]
+    if args.provider:
+        chosen = [p for p in enabled if p["name"] == args.provider]
+        if not chosen:
+            out(f"error: provider {args.provider!r} is not enabled; enable it first (providers enable {args.provider})")
+            return 2
+    elif len(enabled) == 1:
+        chosen = enabled
+    elif not enabled:
+        out("no provider is enabled; see: datafeeder providers list")
+        return 2
+    else:
+        out("several providers are enabled; choose one with --provider NAME (" + ", ".join(p["name"] for p in enabled) + ")")
+        return 2
+    symbols = _symbols_arg(args.symbols, out, "contract")
+    if symbols is None:
+        return 2
+    provider = providers_mod.make_provider(chosen[0]["adapter"])
+    provider.name = chosen[0]["name"]
+    own = fetcher is None
+    if own:
+        fetcher = HttpFetcher(settings.stored_domains(store), contact=resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0],
+                              min_interval=settings.min_interval(store))
+    try:
+        rep = backfill(symbols, store, provider, fetcher, clock, days=args.days)
+    finally:
+        if own:
+            fetcher.close()
+    out(f"{provider.name:12} backfill: {rep.new_bars} new bars (older than the stored history); {rep.symbols_ok} symbols ok, {rep.symbols_failed} failed or refused"
+        " (stored bars, quotes and events untouched)")
+    for err in rep.errors[:20]:
+        out(f"{'':12}   {err[:300]}")
+    return 1 if rep.symbols_failed else 0
+
+
 def _collect(args, store, clock, fetcher, out):
     from datafeeder.crawler import Scheduler
+    if args.collect_cmd == "backfill":
+        return _backfill(args, store, clock, fetcher, out)
     stored = settings.stored_providers(store)
     if not [p for p in stored if p.get("enabled")]:
         out("no provider is enabled; see: datafeeder providers list")
@@ -940,9 +984,14 @@ def build_parser():
     cts.add_parser("show")
     cts.add_parser("set").add_argument("email")
     c = fs.add_parser("collect", help="fetch every enabled provider now")
-    co = c.add_subparsers(dest="collect_cmd", required=True).add_parser("once")
+    cs = c.add_subparsers(dest="collect_cmd", required=True)
+    co = cs.add_parser("once")
     co.add_argument("symbols", nargs="*", metavar="SYMBOL", help="only these symbols (default: the watchlist and the levels)")
     co.add_argument("--level", help="only this level (its lists' symbols, one kind of data)")
+    bf = cs.add_parser("backfill", help="extend stored history BACKWARDS (adds only bars older than the earliest stored; revises nothing)")
+    bf.add_argument("symbols", nargs="+", metavar="SYMBOL", help="symbols that already have stored bars")
+    bf.add_argument("--days", type=int, help="go back at most this many days from today (default: everything the provider returns)")
+    bf.add_argument("--provider", help="the enabled provider to fetch from (needed when several are enabled)")
     b = fs.add_parser("bars", help="stored daily bars, oldest first")
     b.add_argument("symbol")
     b.add_argument("--start", help="YYYY-MM-DD")

@@ -12,6 +12,8 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
 `ROOT:FUT:front`; stock symbols unchanged; the only futures adapter, `yahoo`, is unofficial, front contract only, and nothing is enabled by default). Not covered yet: bonds/yields, FX, crypto, BMV stocks
 (an instrument type plus providers is the planned next step; ask before changing the symbol format).
 
+**Built 2026-11-18:** `datafeeder collect backfill [--days N] [--provider NAME] SYMBOL...` extends history backwards for symbols already stored (only bars older than the earliest; never revises a stored bar, no quotes, no sink events; refuses a symbol whose overlap was re-adjusted beyond `bars.adjust_tolerance`); `collector.backfill`, `MarketStore.prepend_bars`, `tests/test_backfill.py`. Not yet run against the real home.
+
 ## Layout
 - `src/datafeeder/`: `api.py` (REST), `auth.py` (`df_...` tokens, `datafeeder-auth.db`), `crawler.py` (scheduler),
   `collector.py` (bars backfill then incremental, quote), `futures.py` (futures symbols, specs, `front` alias, fetch schedule: a few local times a day; settings only, no tables), `market.py` (the market clock: pure `phase_at` standard|afterhours|paused with DST and holidays, plus its stored settings `market.*`; `datafeeder market ...`; quotes of levels and the legacy watchlist follow it, bars levels and futures do not), `lists.py` (ticker lists and levels: the user's collection plan, CLI-managed, REST/MCP read-only), `providers.py` (adapters behind a small interface; `cboe` for stocks, `yahoo` for the futures front contract only),

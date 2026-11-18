@@ -30,6 +30,7 @@ class Report:
     quotes: int = 0
     symbols_ok: int = 0
     symbols_failed: int = 0
+    refused: list[str] = field(default_factory=list)       # backfill: symbols refused (history re-adjusted, no overlap, nothing stored)
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -147,3 +148,55 @@ def _quote(sym, store, provider, fetcher, now, report) -> None:
         q["ts"] = now.isoformat(timespec="seconds")
     store.append_quote(sym, q)
     report.quotes += 1
+
+
+class _Refused(Exception):
+    pass
+
+
+def backfill(symbols, store: MarketStore, provider, fetcher, clock, *, days: int | None = None,
+             timeframe: str = TIMEFRAME) -> Report:
+    """Extend history BACKWARDS for symbols that already have bars: insert only bars strictly older than the earliest stored
+    bar (`store.prepend_bars`); nothing stored is revised, overwritten or deleted, quotes are never fetched and no event is
+    announced. `days` limits how far back from today (None = everything the provider returns).
+    A symbol is REFUSED (reported in `errors` and `refused`, nothing written) when it has no stored bars, when the payload
+    does not overlap the stored bars (nothing to verify against), or when any overlapping close differs from the stored one by
+    more than `bars.adjust_tolerance` (the provider re-adjusted its history: a split; the user decides what to do)."""
+    report = Report(provider=provider.name)
+    start = (clock.now() - timedelta(days=int(days))).date().isoformat() if days else None
+    tolerance = settings.adjust_tolerance(store)
+    for raw in symbols:
+        sym = raw
+        try:
+            sym = futures.check_collectable(raw)
+            _backfill_one(sym, store, provider, fetcher, start, tolerance, report, timeframe)
+            report.symbols_ok += 1
+        except _Refused as e:
+            report.refused.append(sym)
+            report.errors.append(f"{sym}: refused: {e}; nothing changed")
+            report.symbols_failed += 1
+        except Exception as e:      # one symbol never stops the others
+            report.errors.append(f"{sym}: {e}")
+            report.symbols_failed += 1
+    return report
+
+
+def _backfill_one(sym, store, provider, fetcher, start, tolerance, report, timeframe) -> None:
+    first, last = store.first_bar_ts(sym, timeframe), store.last_bar_ts(sym, timeframe)
+    if first is None:
+        raise _Refused("no stored bars (use: collect once SYMBOL, which backfills a new symbol)")
+    full = provider.parse_bars(fetcher.fetch(provider.bars_request(sym, timeframe)).text, None)
+    fetched = {b["ts"]: b for b in full}
+    if not any(ts < first for ts in fetched):
+        return                                  # the provider has nothing older: nothing to add
+    stored = {b["ts"]: b for b in store.read_bars(sym, timeframe, start=first, end=last)}
+    common = sorted(stored.keys() & fetched.keys())
+    if not common:
+        raise _Refused("the provider's data does not overlap the stored bars, so it cannot be checked against them")
+    for ts in common:       # every overlapping bar, not just anchors
+        old, new = stored[ts]["close"], fetched[ts]["close"]
+        if old and new and abs(new - old) / abs(old) > tolerance:
+            raise _Refused(f"the provider's history was re-adjusted (close on {ts} is {new:g}, stored {old:g}, ratio {old / new:.4g}, "
+                           f"tolerance {tolerance:g}); a split? review it, then rebuild the symbol on purpose")
+    older = [b for b in full if b["ts"] < first and (start is None or b["ts"] >= start)]
+    report.new_bars += store.prepend_bars(sym, timeframe, older, source=provider.name)

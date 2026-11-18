@@ -30,6 +30,7 @@ Or by hand with the CLI (`.venv/bin/datafeeder`):
     datafeeder providers enable cboe --interval 3600 --backfill-days 400
     datafeeder watch add NVDA SOXX                     # the symbols to collect
     datafeeder collect once                            # fetch now and print the report
+    datafeeder collect backfill --days 3650 NVDA       # add OLDER bars to a symbol already stored (revises nothing; refuses a split re-adjustment)
     datafeeder bars NVDA --limit 5 ; datafeeder symbols ; datafeeder quote NVDA
     datafeeder start                                   # background daemon on 127.0.0.1:8703
     datafeeder tokens create analyst                   # shown once; send it as a Bearer token
