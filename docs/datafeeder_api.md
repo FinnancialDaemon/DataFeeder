@@ -244,7 +244,7 @@ Every JSON body, success or error, carries:
 | `provider` | always `"datafeeder"` |
 | `quality` | `"delayed"` for data from a delayed provider (Cboe), `"unofficial"` for a free source with no exchange licence or guarantee, else `"n/a"`. For a quote, the quality of its `source`; for stock bars and symbols, `"delayed"` when any provider that has run is a delayed one. For futures bars it is the quality of the provider recorded in the point-in-time log (`bars_log.source`) for the newest bar, worst of that and the last quote's source, and never better than `"delayed"` for futures (a provider declaring `realtime` is reported `delayed`) and `"unofficial"` when the provider is unknown. An answer that mixes sources (batch, `/v1/symbols`) takes the worst: `unofficial` over `delayed` over `n/a`. Errors, health, configuration: `"n/a"`. |
 
-`delayed` means about 15 minutes late. `unofficial` means a free source that may be late, incomplete or not the official settlement (the `yahoo` futures adapter reports it).
+`official` (the `tiingo` adapter: a documented API with the person's key; ranked with `n/a`, so any `delayed` or `unofficial` source in an answer wins) can also appear as a quote's `quality`. `delayed` means about 15 minutes late. `unofficial` means a free source that may be late, incomplete or not the official settlement (the `yahoo` futures adapter reports it).
 Both are research grade, not for execution; neither is real time.
 
 ## 6. Errors

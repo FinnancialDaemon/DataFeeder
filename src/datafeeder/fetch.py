@@ -58,7 +58,8 @@ def check_symbol(symbol: str) -> str:
 class Request:
     url: str
     params: dict = field(default_factory=dict)
-    headers: dict = field(default_factory=dict)
+    headers: dict = field(default_factory=dict, repr=False)     # may carry a secret (an Authorization header): never in a repr
+    retry_rate_limit: bool = True      # False: HTTP 429 is a clear error at once, no backoff and no retry (a quota-limited API)
 
 
 @dataclass
@@ -109,6 +110,8 @@ class HttpFetcher:
                 raise FeedError(f"{req.url}: {type(e).__name__}") from e
             except httpx.HTTPError as e:
                 raise FeedError(f"{req.url}: {type(e).__name__}") from e
+            if r.status_code == 429 and not req.retry_rate_limit:
+                raise FeedError(f"{req.url}: HTTP 429, rate limit reached; not retried (wait, or set a larger `datafeeder min-interval`)")
             if r.status_code in RETRY_STATUS and attempt < RETRIES:
                 try:
                     delay = float(r.headers.get("Retry-After", ""))

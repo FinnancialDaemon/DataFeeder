@@ -1224,6 +1224,7 @@ def _main(argv, out, *, clock=None, fetcher=None) -> int:
     except ConfigError as e:
         out(f"error: {e}")
         return 1
+    providers_mod.set_secrets_dir(instance.secrets_dir)      # the Tiingo token is read from this home's secrets/
     if args.cmd in (None, "run"):
         return daemon.run_with_pidfile(instance, out)
     return run(args, instance, out=out, clock=clock, fetcher=fetcher)

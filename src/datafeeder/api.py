@@ -154,7 +154,7 @@ ROUTES = (        # all GET: the API has no write route
     _route("GET", f"{P}/levels", "levels", SCOPE),
     _route("GET", f"{P}/futures", "futures", SCOPE),
 )
-QUALITY_RANK = {"realtime": 0, "n/a": 1, "delayed": 2, "unofficial": 3}     # worst wins when one answer mixes sources
+QUALITY_RANK = {"realtime": 0, "official": 1, "n/a": 1, "delayed": 2, "unofficial": 3}     # worst wins when one answer mixes sources
 
 
 def _futures_quality(q: str) -> str:

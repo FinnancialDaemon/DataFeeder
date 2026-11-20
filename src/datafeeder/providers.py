@@ -13,11 +13,14 @@ Bars are `{"ts", "open", "high", "low", "close", "volume"}` with `ts` the ISO da
 """
 import json
 import math
+import os
 import re
+import stat
 from datetime import datetime, timedelta, timezone
 from typing import Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from datafeeder.config import datafeeder_home
 from datafeeder.errors import FeedError
 from datafeeder.fetch import Request, check_symbol
 
@@ -320,6 +323,160 @@ class YahooEquityProvider:
                 "price": float(price), "bid": None, "ask": None, "volume": _num(meta.get("regularMarketVolume")),
                 "prev_close": prev if prev is not None else _num(meta.get("chartPreviousClose"))}
 
+# ---- Tiingo: US stocks and ETFs, daily bars and a quote (official API, free key; the key is a secret) ---------------------
+# Written 2026-11-20 FROM MEMORY, no network: nothing below is verified against the real API (see docs/datafeeder.md). It is
+# coded defensively: a response that does not match the expected shape raises FeedError and nothing is stored.
+# Bars: GET /tiingo/daily/{ticker}/prices?startDate=YYYY-MM-DD&format=json, header `Authorization: Token <key>`, answers a JSON list
+# of {date 'YYYY-MM-DDT00:00:00.000Z', open, high, low, close, volume, adjOpen..adjVolume, divCash, splitFactor}. The stored bars are
+# split-adjusted and NOT dividend-adjusted (how Cboe and yahoo_equity are stored), so the adapter takes Tiingo's RAW
+# open/high/low/close/volume and divides prices by (multiplies volume by) the product of the `splitFactor` of every LATER row; the
+# adj* fields and divCash are never used. Quote: GET /iex/{ticker}, a one-element list (last or tngoLast, prevClose, timestamp, volume).
+# Free tier (from memory): ~50 requests/hour, 1000/day, 500 unique symbols/month: set `datafeeder min-interval set 75` (example: 3600/50
+# = 72 s plus margin; it applies to every host) and the adapter surfaces HTTP 429 at once instead of retrying.
+TIINGO_HOST = "api.tiingo.com"
+TIINGO_URL = f"https://{TIINGO_HOST}"
+TIINGO_TOKEN_FILE = "tiingo.token"
+TIINGO_FIRST_START = "1970-01-01"        # an old start: the first fetch is the full history, not the API's default window
+_TIINGO_TOKEN_MAX = 512
+_TIINGO_TOKEN_RE = re.compile(r"^[\x21-\x7e]+\Z")
+_TIINGO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:T00:00:00(?:\.0+)?(?:Z|\+00:00))?\Z")
+_SECRETS_DIR = None        # set by the CLI for --home; None = <DATAFEEDER_HOME>/secrets
+
+
+def set_secrets_dir(path) -> None:
+    """Where secret files (the Tiingo token) are read from; the CLI sets it from the instance's home."""
+    global _SECRETS_DIR
+    _SECRETS_DIR = path
+
+
+def read_tiingo_token(path=None) -> str:
+    """The key in `<home>/secrets/tiingo.token`: a regular file, mode 600 (group/other access refused, as for the sink token), one
+    printable line. Read at every request, never kept. Errors name the file and never contain its content."""
+    path = path or (_SECRETS_DIR if _SECRETS_DIR is not None else datafeeder_home() / "secrets") / TIINGO_TOKEN_FILE
+    where = f"the tiingo token file {path}"
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise FeedError(f"{where} was not found (put your key there, one line, then chmod 600)") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise FeedError(f"{where} is not a regular file")
+    if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise FeedError(f"{where} must not be readable by group or others (chmod 600)")
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            text = f.read(_TIINGO_TOKEN_MAX + 8)
+    except (OSError, ValueError):
+        raise FeedError(f"{where} cannot be read as plain text") from None
+    token = text.strip()
+    if not token or len(token) > _TIINGO_TOKEN_MAX or not _TIINGO_TOKEN_RE.match(token):
+        raise FeedError(f"{where} must hold exactly one token on one line")
+    return token
+
+
+class TiingoProvider:
+    """Daily bars and quotes for US stocks and ETFs from Tiingo (see the block comment above). Refuses futures-form symbols and
+    indices (`_VIX`). The bar still in progress (dated today in New York before 16:30) is dropped, as `yahoo_equity` does."""
+    name = "tiingo"
+    quality = "official"
+    timeframes = ("1d",)
+    range_by_days = True      # the collector passes `days=`: the first fetch asks for the backfill window, later ones overlap the stored bars
+
+    def __init__(self, now=None, token_file=None):
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._token_file = token_file
+        self._asked: str | None = None      # the Tiingo ticker of the last request; the quote parser checks the answer against it
+
+    def _ticker(self, symbol: str) -> str:
+        from datafeeder import futures      # lazy: futures imports this module
+        if futures.parse(symbol) is not None:
+            raise FeedError(f"tiingo serves stocks and ETFs only, not the futures symbol {symbol!r}")
+        s = check_symbol(symbol)
+        if s.startswith("_"):
+            raise FeedError(f"tiingo serves stocks and ETFs only, not the index symbol {symbol!r}")
+        self._asked = s.replace(".", "-")       # class shares are written with a dash (BRK-B); from memory, unverified
+        return self._asked
+
+    def _headers(self) -> dict:
+        return {"Authorization": f"Token {read_tiingo_token(self._token_file)}"}
+
+    def bars_request(self, symbol: str, timeframe: str = "1d", days: int | None = None) -> Request:
+        if timeframe not in self.timeframes:
+            raise FeedError(f"tiingo gives no {timeframe} bars here")
+        ticker = self._ticker(symbol)
+        if days is None:
+            start = TIINGO_FIRST_START
+        else:
+            start = (self._now().astimezone(timezone.utc).date() - timedelta(days=int(days))).isoformat()
+        return Request(f"{TIINGO_URL}/tiingo/daily/{ticker}/prices", {"format": "json", "startDate": start},
+                       self._headers(), retry_rate_limit=False)
+
+    def quote_request(self, symbol: str) -> Request:
+        return Request(f"{TIINGO_URL}/iex/{self._ticker(symbol)}", {}, self._headers(), retry_rate_limit=False)
+
+    def parse_bars(self, text: str, since: str | None = None) -> list[dict]:
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            raise FeedError("unreadable tiingo price data") from None
+        if not isinstance(payload, list):
+            raise FeedError("unreadable tiingo price data (not a list)")
+        parsed = []       # (date, o, h, l, c, v, splitFactor): the factors need EVERY row, usable or not
+        for r in payload:
+            if not isinstance(r, dict):
+                raise FeedError("unreadable tiingo price data (a row is not an object)")
+            missing = [k for k in ("date", "open", "high", "low", "close", "volume", "splitFactor") if k not in r]
+            if missing:
+                raise FeedError(f"tiingo price data lacks the field {missing[0]!r} (expected date, open, high, low, close, volume, "
+                                "splitFactor); refusing to store it")
+            m = _TIINGO_DATE_RE.match(r["date"]) if isinstance(r["date"], str) else None
+            try:
+                ts = datetime.strptime(m.group(1), "%Y-%m-%d").date().isoformat() if m else None
+            except ValueError:
+                ts = None
+            if ts is None:
+                raise FeedError("tiingo gave a date in an unexpected format; refusing to store it")
+            sf = r["splitFactor"]
+            if not _is_num(sf) or not math.isfinite(sf) or sf <= 0:
+                raise FeedError("tiingo gave an unusable splitFactor; cannot split-adjust, refusing to store the data")
+            parsed.append((ts, r["open"], r["high"], r["low"], r["close"], r["volume"], float(sf)))
+        parsed.sort(key=lambda x: x[0])
+        now = self._now().astimezone(_NY)
+        today = now.date().isoformat()
+        session_over = (now.hour, now.minute) >= YAHOO_SESSION_DONE
+        bars, later = {}, 1.0                     # `later`: product of the splitFactors of the rows after the current one
+        for ts, o, h, l, c, v, sf in reversed(parsed):
+            factor, later = later, later * sf
+            if not all(_is_num(x) and math.isfinite(x) for x in (o, h, l, c, v)):
+                continue       # a null or non-finite field: the bar is skipped, not trusted
+            if (since and ts < since) or (ts == today and not session_over):
+                continue       # before `since`, or the session is still in progress (wait for the finished bar)
+            bar = {"ts": ts, "open": o / factor, "high": h / factor, "low": l / factor, "close": c / factor, "volume": v * factor}
+            if good_bar(bar):
+                bars[ts] = bar
+        return [bars[k] for k in sorted(bars)]
+
+    def parse_quote(self, text: str) -> dict:
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            raise FeedError("unreadable tiingo quote") from None
+        if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+            raise FeedError("unreadable tiingo quote (expected a one-element list)")
+        q = payload[0]
+        if q.get("ticker") is not None and (not isinstance(q["ticker"], str) or q["ticker"].upper() != self._asked):
+            raise FeedError(f"tiingo answered for {q['ticker']!r}, asked for {self._asked}; refusing to label the data")
+        price = next((q[k] for k in ("last", "tngoLast") if _is_num(q.get(k)) and math.isfinite(q[k]) and q[k] > 0), None)
+        if price is None:
+            raise FeedError("quote has no usable price")
+        try:
+            when = datetime.fromisoformat(q["timestamp"])
+            if when.tzinfo is None:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise FeedError("quote has no usable timestamp") from None
+        return {"ts": when.astimezone(timezone.utc).isoformat(timespec="seconds"), "source": self.name, "price": float(price),
+                "bid": None, "ask": None, "volume": _num(q.get("volume")), "prev_close": _num(q.get("prevClose"))}
+
 
 def _is_num(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool)
@@ -333,14 +490,15 @@ def _tz(meta: dict):
         return timezone(timedelta(seconds=offset)) if _is_num(offset) else timezone.utc
 
 
-ADAPTERS = {"cboe": CboeProvider, "yahoo": YahooFrontProvider, "yahoo_equity": YahooEquityProvider}
+ADAPTERS = {"cboe": CboeProvider, "yahoo": YahooFrontProvider, "yahoo_equity": YahooEquityProvider, "tiingo": TiingoProvider}
 # Shipped examples (example, not a recommendation). Nothing is enabled until the user adopts one with an interval.
 EXAMPLE_PROVIDERS = (
     {"name": "cboe", "adapter": "cboe", "hosts": [CBOE_HOST], "quality": "delayed"},
     {"name": "yahoo", "adapter": "yahoo", "hosts": [YAHOO_HOST], "quality": "unofficial"},
     {"name": "yahoo_equity", "adapter": "yahoo_equity", "hosts": [YAHOO_HOST], "quality": "unofficial"},
+    {"name": "tiingo", "adapter": "tiingo", "hosts": [TIINGO_HOST], "quality": "official"},
 )
-EXAMPLE_ALLOWED_DOMAINS = (CBOE_HOST, YAHOO_HOST)
+EXAMPLE_ALLOWED_DOMAINS = (CBOE_HOST, YAHOO_HOST, TIINGO_HOST)
 
 
 def make_provider(adapter: str) -> Provider:
