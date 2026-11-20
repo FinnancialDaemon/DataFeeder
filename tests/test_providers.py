@@ -71,7 +71,7 @@ def test_adapter_builds_requests_with_validated_symbols_and_parses_text():
 
 
 def test_registry_and_examples_are_labelled_and_none_is_enabled():
-    assert set(providers.ADAPTERS) == {"cboe", "yahoo"}
+    assert set(providers.ADAPTERS) == {"cboe", "yahoo", "yahoo_equity"}
     assert all("enabled" not in e and "interval_s" not in e for e in providers.EXAMPLE_PROVIDERS)   # no default interval
     assert "example, not a recommendation" == providers.EXAMPLE_LABEL
     assert providers.EXAMPLE_ALLOWED_DOMAINS == ("cdn-api.cboe.com", "query1.finance.yahoo.com")

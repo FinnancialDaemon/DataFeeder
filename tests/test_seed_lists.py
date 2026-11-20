@@ -100,3 +100,29 @@ def test_seed_no_fetch_flag_installs_list_only(inst):
     code, text = cli(inst, "lists", "seed", "etfs_reference", "--no-backfill", fetcher=f)
     assert code == 0 and not f.calls
     assert "SPY" in cli(inst, "lists", "show", "etfs_reference")[1]
+
+
+def test_seed_with_the_yahoo_equity_provider(inst):
+    """The seed path works with a provider whose stored name is not 'cboe' (and reads by range, one request per symbol)."""
+    from zoneinfo import ZoneInfo
+    ny = ZoneInfo("America/New_York")
+    stamps = [int(datetime(2026, 1, d, 9, 30, tzinfo=ny).timestamp()) for d in (2, 5)]
+
+    class YF:
+        def __init__(self):
+            self.requests = []
+
+        def fetch(self, req):
+            self.requests.append(req)
+            sym = req.url.rsplit("/", 1)[1]
+            return Response(200, json.dumps({"chart": {"result": [{
+                "meta": {"symbol": sym, "instrumentType": "ETF", "exchangeTimezoneName": "America/New_York", "dataGranularity": "1d"},
+                "timestamp": stamps, "indicators": {"quote": [{"open": [10, 11], "high": [12, 13], "low": [9, 10],
+                                                                "close": [11, 12], "volume": [5, 6]}]}}]}}), {})
+
+    cli(inst, "providers", "enable", "yahoo_equity")
+    f = YF()
+    code, text = cli(inst, "lists", "seed", "etfs_reference", "--days", "365", fetcher=f)
+    assert code == 0, text
+    assert len(f.requests) == len(APPROVED) and {r.params["range"] for r in f.requests} == {"5y"}
+    assert "2026-01-05" in cli(inst, "bars", "SPY")[1]

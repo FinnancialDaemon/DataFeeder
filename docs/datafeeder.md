@@ -114,10 +114,20 @@ the scheduler, the API, the tokens and the MCP server are new (modelled on NewsF
 ## Providers (`providers.py`)
 A provider is a small class: `name`, `quality`, `timeframes`, `bars_request`, `parse_bars`, `quote_request`, `parse_quote`.
 It does **no I/O**: it builds `Request`s and parses text. Adding IBKR or OpenBB later means writing such a class and
-putting it in `ADAPTERS`; nothing else changes. `cboe` (stocks) and `yahoo` (futures front contract) ship.
+putting it in `ADAPTERS`; nothing else changes. `cboe` (stocks), `yahoo` (futures front contract) and `yahoo_equity` (US stocks and ETFs, unofficial) ship.
 - **cboe:** `https://cdn-api.cboe.com/api/global/delayed_quotes/{charts/historical,quotes}/SYMBOL.json`. Free, about 15
   minutes delayed, research grade, `quality: "delayed"`. The historical file reaches back to 2004 for large caps, hence the
   `backfill_days` window. Malformed rows are skipped, not trusted. A quote without a positive price is an error.
+- **yahoo_equity** (`YahooEquityProvider`, US stocks and ETFs, daily bars and quotes, quality `unofficial`; added 2026-11-20 by the user's decision, because Cboe has bars for only some ETFs): the same undocumented chart endpoint
+  (`query1.finance.yahoo.com/v8/finance/chart/SYMBOL?range=R&interval=1d&events=div|split`), a separate adapter so the futures `yahoo` behaviour is unchanged. Shape checked live 2026-11-20 (XLK): `meta{symbol, instrumentType, exchangeTimezoneName}`,
+  `timestamp[]` (epoch seconds, the open of the New York session), `indicators.quote[0]{open,high,low,close,volume}`, `indicators.adjclose[0]`, `events{dividends,splits}`. Shipped example, off by default ("example, not a recommendation");
+  allow `query1.finance.yahoo.com` to use it. **Terms caveat (same as `yahoo`): Yahoo's terms forbid automated access or collection without permission; personal research use, at the user's own risk, can break without notice.**
+  - **Prices:** the plain `close` (split-adjusted, NOT dividend-adjusted), which is how Cboe bars are stored. `adjclose` is never used. Bar date = the New York date of the timestamp. A row with any null or non-finite field is skipped, then `good_bar()` applies. `since` is inclusive, like Cboe.
+  - **Live session:** the bar dated today in New York before 16:30 New York is dropped (the session is not finished). The Cboe path keeps and refetches the live bar instead; this adapter does not, so the stored last bar is always a finished session (early-close days: it appears after 16:30 too).
+  - **Symbols:** checked with `check_symbol`; futures-form symbols and indices (`_VIX`) are refused with a clear error; a dot becomes a dash on the wire (`BRK.B` -> `BRK-B`). A response whose `instrumentType` is not ETF or EQUITY, or whose `meta.symbol` is not the one asked, is refused (never mislabelled).
+  - **Range:** chosen by the days requested: <= 5 years `5y`, <= 10 years `10y`, else (or no limit) `max`. The collector passes the days (adapter attribute `range_by_days`): first fetch = the backfill window; incremental fetch = back to the oldest stored bar (so the re-adjustment check overlaps; this is up to a few thousand rows per symbol per run); `collect backfill` = its `--days`.
+  - **Quote:** `range=1d`; `price`/`ts` from `meta.regularMarketPrice`/`regularMarketTime`, `volume` from `regularMarketVolume`, `prev_close` from `previousClose` (else `chartPreviousClose`); no bid/ask. `source` is the provider's stored name.
+  - **Mixing providers:** `bars` is keyed `(symbol, timeframe, ts)` with no provider, so two providers collecting one symbol write the SAME rows: the later write replaces the earlier for a date (`bars_log` keeps both versions with their `source`; `bar_sources` lists them). Collect a symbol from one provider; if Cboe bars exist for a symbol, a `yahoo_equity` run revises them (and the re-adjustment guard may rewrite the history if closes differ beyond `bars.adjust_tolerance`). `backfill` never overwrites stored bars, so it is the safe way to add older history from the other provider.
 - **yahoo** (`YahooFrontProvider`, futures only, quality `unofficial`): Yahoo's undocumented chart endpoint on `query1.finance.yahoo.com`; no new dependency (no yfinance library).
   Serves the **front contract only**. Added by the user's explicit decision 2026-11-09, with this caveat: Yahoo's terms (legal.yahoo.com) forbid automated access or collection without permission, so it is for personal
   research at the user's own risk and can break without notice. Nothing is enabled by default; it is a shipped example, "example, not a recommendation". Allow `query1.finance.yahoo.com` to use it.
@@ -186,7 +196,7 @@ URL but never the query string. The symbol check (`^[A-Z][A-Z0-9.-]{0,9}$`) runs
   is collected on a schedule). It is idempotent: an existing list is left as the user has it. Then, unless `--no-backfill`, it
   fetches daily bars for each active member (no stored bars: `collect` bars only, no quotes; stored: backward `backfill`) and
   prints `no bars for N: SYM ...` for every symbol the provider returned nothing for; exit 1 if any, or any error. Fetching
-  needs one enabled provider (`--provider` if several). Source of the set: trading's `design_docs/screener_explorer.md` 7.
+  needs one enabled provider (`--provider` if several; `yahoo_equity` covers ETFs Cboe lacks, with the terms caveat above, and reads by `--days`: no `--days` asks Yahoo for `range=max`). Source of the set: trading's `design_docs/screener_explorer.md` 7.
 - **Removal keeps history:** `lists remove` sets `removed_at` (row kept); `lists rm` soft-removes all members and drops the list;
   `lists rename` moves the history with the list. Stored bars and quotes are never deleted by any of these.
 - **Scheduling:** each level runs on its own `interval_s` (jitter and backoff as for providers), with its provider's adapter

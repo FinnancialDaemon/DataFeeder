@@ -215,6 +215,112 @@ class YahooFrontProvider:
                 "prev_close": _num(meta.get("chartPreviousClose"))}
 
 
+# ---- Yahoo Finance chart endpoint: US stocks and ETFs, daily bars (free, unofficial, undocumented) ---------------------
+# Added 2026-11-20 by the user's decision (extend Yahoo to ETFs because Cboe has bars for only some of them). A separate
+# adapter on purpose: `YahooFrontProvider` above (futures front contract) is unchanged. Shape checked live 2026-11-20
+# (XLK, range=10y, interval=1d, events=div|split): chart.result[0] has meta{symbol, instrumentType 'ETF',
+# exchangeTimezoneName}, timestamp[] (epoch seconds, the OPEN of the New York session), indicators.quote[0]{open, high, low,
+# close, volume}, indicators.adjclose[0].adjclose and events{dividends, splits}.
+# Prices are the plain `close` (split-adjusted, NOT dividend-adjusted), which is how Cboe bars are stored; `adjclose` is
+# never used (mixing the two would look like a re-adjustment at every dividend). Same terms caveat as `yahoo`: Yahoo's
+# terms forbid automated access without permission; personal research use, at the user's own risk, can break any time.
+YAHOO_EQUITY_TYPES = ("ETF", "EQUITY")
+YAHOO_SESSION_DONE = (16, 30)          # New York time: a bar dated today before this is a session still in progress
+_NY = ZoneInfo("America/New_York")
+
+
+def yahoo_range(days: int | None) -> str:
+    """The `range` that covers `days` calendar days back: <= 5 years '5y', <= 10 years '10y', else (or no limit) 'max'."""
+    if days is None:
+        return "max"
+    return "5y" if days <= 5 * 365 else "10y" if days <= 10 * 365 else "max"
+
+
+class YahooEquityProvider:
+    """Daily bars and quotes for US stocks and ETFs from Yahoo's chart endpoint. Refuses futures-form symbols, indices
+    (`_VIX`), and any response whose `instrumentType` is not ETF or EQUITY. The bar still in progress (dated today in New
+    York before 16:30) is dropped; the Cboe adapter keeps it and refetches it, this one waits for the finished session."""
+    name = "yahoo_equity"
+    quality = "unofficial"
+    timeframes = ("1d",)
+    range_by_days = True      # the collector passes `days=` to bars_request, so the first fetch asks for what the backfill needs
+
+    def __init__(self, now=None):
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._asked: str | None = None      # the Yahoo ticker of the last request; the parsers check the answer against it
+
+    def _ticker(self, symbol: str) -> str:
+        from datafeeder import futures      # lazy: futures imports this module
+        if futures.parse(symbol) is not None:
+            raise FeedError(f"yahoo_equity serves stocks and ETFs only, not the futures symbol {symbol!r}")
+        s = check_symbol(symbol)
+        if s.startswith("_"):
+            raise FeedError(f"yahoo_equity serves stocks and ETFs only, not the index symbol {symbol!r}")
+        self._asked = s.replace(".", "-")       # Yahoo writes class shares with a dash (BRK-B)
+        return self._asked
+
+    def bars_request(self, symbol: str, timeframe: str = "1d", days: int | None = None) -> Request:
+        if timeframe not in self.timeframes:
+            raise FeedError(f"yahoo_equity gives no {timeframe} bars here")
+        rng = yahoo_range(days)
+        # range=max makes Yahoo return MONTHLY bars whatever `interval` says (found 2026-11-20); explicit period bounds keep them daily
+        window = {"period1": "0", "period2": "9999999999"} if rng == "max" else {"range": rng}
+        return Request(f"{YAHOO_CHART}/{self._ticker(symbol)}", {**window, "interval": "1d", "events": "div|split"})
+
+    def quote_request(self, symbol: str) -> Request:
+        return Request(f"{YAHOO_CHART}/{self._ticker(symbol)}", {"range": "1d", "interval": "1d"})
+
+    def _result(self, text: str) -> dict:
+        chart = _json(text, "yahoo data").get("chart") or {}
+        results = chart.get("result")
+        if not results or not isinstance(results[0], dict) or not isinstance(results[0].get("meta"), dict):
+            raise FeedError("yahoo gave no data" + (f": {chart['error'].get('description')}" if isinstance(chart.get("error"), dict) else ""))
+        res = results[0]
+        meta = res["meta"]
+        if meta.get("instrumentType") not in YAHOO_EQUITY_TYPES:
+            raise FeedError(f"yahoo_equity serves stocks and ETFs only; yahoo says {meta.get('instrumentType')!r} for {meta.get('symbol')!r}")
+        if self._asked is not None and str(meta.get("symbol") or "").upper() != self._asked:
+            raise FeedError(f"yahoo answered for {meta.get('symbol')!r}, asked for {self._asked}; refusing to label the data")
+        return res
+
+    def parse_bars(self, text: str, since: str | None = None) -> list[dict]:
+        res = self._result(text)
+        if res["meta"].get("dataGranularity") != "1d":
+            raise FeedError(f"yahoo gave {res['meta'].get('dataGranularity')!r} bars, not daily; refusing to store them as daily")
+        tz = _tz(res["meta"])
+        try:
+            stamps, q = res["timestamp"], res["indicators"]["quote"][0]
+            rows = list(zip(stamps, q["open"], q["high"], q["low"], q["close"], q["volume"]))
+        except (KeyError, TypeError, IndexError):
+            raise FeedError("unreadable yahoo price data") from None
+        now = self._now().astimezone(_NY)
+        today = now.date().isoformat()
+        session_over = (now.hour, now.minute) >= YAHOO_SESSION_DONE
+        bars = {}
+        for t, o, h, l, c, v in rows:
+            if not all(_is_num(x) and math.isfinite(x) for x in (t, o, h, l, c, v)):
+                continue       # a null or non-finite field: the bar is skipped, not trusted
+            ts = datetime.fromtimestamp(t, tz).date().isoformat()
+            if since and ts < since:
+                continue
+            if ts == today and not session_over:
+                continue       # the session is still in progress: wait for the finished bar
+            bar = {"ts": ts, "open": float(o), "high": float(h), "low": float(l), "close": float(c), "volume": float(v)}
+            if good_bar(bar):
+                bars[ts] = bar
+        return [bars[k] for k in sorted(bars)]
+
+    def parse_quote(self, text: str) -> dict:
+        meta = self._result(text)["meta"]
+        price, when = meta.get("regularMarketPrice"), meta.get("regularMarketTime")
+        if not _is_num(price) or not math.isfinite(price) or price <= 0 or not _is_num(when) or not math.isfinite(when):
+            raise FeedError("quote has no usable price")
+        prev = _num(meta.get("previousClose"))
+        return {"ts": datetime.fromtimestamp(when, timezone.utc).isoformat(timespec="seconds"), "source": self.name,
+                "price": float(price), "bid": None, "ask": None, "volume": _num(meta.get("regularMarketVolume")),
+                "prev_close": prev if prev is not None else _num(meta.get("chartPreviousClose"))}
+
+
 def _is_num(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool)
 
@@ -227,11 +333,12 @@ def _tz(meta: dict):
         return timezone(timedelta(seconds=offset)) if _is_num(offset) else timezone.utc
 
 
-ADAPTERS = {"cboe": CboeProvider, "yahoo": YahooFrontProvider}
+ADAPTERS = {"cboe": CboeProvider, "yahoo": YahooFrontProvider, "yahoo_equity": YahooEquityProvider}
 # Shipped examples (example, not a recommendation). Nothing is enabled until the user adopts one with an interval.
 EXAMPLE_PROVIDERS = (
     {"name": "cboe", "adapter": "cboe", "hosts": [CBOE_HOST], "quality": "delayed"},
     {"name": "yahoo", "adapter": "yahoo", "hosts": [YAHOO_HOST], "quality": "unofficial"},
+    {"name": "yahoo_equity", "adapter": "yahoo_equity", "hosts": [YAHOO_HOST], "quality": "unofficial"},
 )
 EXAMPLE_ALLOWED_DOMAINS = (CBOE_HOST, YAHOO_HOST)
 

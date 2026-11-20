@@ -11,7 +11,7 @@ Incremental rule: the first run for a symbol fetches from `backfill_days` ago (o
 fetched again and revised by the provider's final numbers (`INSERT OR REPLACE`).
 """
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from datafeeder.errors import FeedError
 from datafeeder import futures
@@ -66,7 +66,7 @@ def collect(symbols, store: MarketStore, provider, fetcher, clock, *, backfill_d
             report.symbols_failed += 1
             continue
         failed = False
-        steps = (("bars", lambda: _bars(sym, store, provider, fetcher, start, report, timeframe)),
+        steps = (("bars", lambda: _bars(sym, store, provider, fetcher, start, report, timeframe, now.date())),
                  ("quote", lambda: _quote(sym, store, provider, fetcher, now, report)))
         todo = [s for s in steps if s[0] in kinds and sym not in skip.get(s[0], ())]
         if not todo:
@@ -107,9 +107,21 @@ def _find_readjustment(stored: list[dict], fetched: dict, tolerance: float) -> d
             "ratio": old["close"] / new["close"], "tolerance": tolerance}
 
 
-def _bars(sym, store, provider, fetcher, start, report, timeframe=TIMEFRAME) -> None:
+def _bars_request(provider, sym, timeframe, since, today):
+    """The bars request. A provider with `range_by_days` (Yahoo: it must be told how far back to read) is told how many days
+    back from `since` (an ISO date; None = everything); other providers return their whole history and are asked as before."""
+    if not getattr(provider, "range_by_days", False):
+        return provider.bars_request(sym, timeframe)
+    days = None if since is None else max(1, (today - date.fromisoformat(since[:10])).days + 7)
+    return provider.bars_request(sym, timeframe, days=days)
+
+
+def _bars(sym, store, provider, fetcher, start, report, timeframe=TIMEFRAME, today=None) -> None:
     last = store.last_bar_ts(sym, timeframe)
-    text = fetcher.fetch(provider.bars_request(sym, timeframe)).text
+    # First fetch: as far back as the backfill window says. Incremental: back to the oldest stored bar, so a provider that
+    # reads by range still overlaps the stored history (the re-adjustment check and its rewrite need that).
+    since = start if last is None else store.first_bar_ts(sym, timeframe)
+    text = fetcher.fetch(_bars_request(provider, sym, timeframe, since, today or datetime.now(timezone.utc).date())).text
     if last is None:
         bars = provider.parse_bars(text, start)
         report.new_bars += len(bars)
@@ -163,13 +175,14 @@ def backfill(symbols, store: MarketStore, provider, fetcher, clock, *, days: int
     does not overlap the stored bars (nothing to verify against), or when any overlapping close differs from the stored one by
     more than `bars.adjust_tolerance` (the provider re-adjusted its history: a split; the user decides what to do)."""
     report = Report(provider=provider.name)
+    today = clock.now().date()
     start = (clock.now() - timedelta(days=int(days))).date().isoformat() if days else None
     tolerance = settings.adjust_tolerance(store)
     for raw in symbols:
         sym = raw
         try:
             sym = futures.check_collectable(raw)
-            _backfill_one(sym, store, provider, fetcher, start, tolerance, report, timeframe)
+            _backfill_one(sym, store, provider, fetcher, start, tolerance, report, timeframe, today)
             report.symbols_ok += 1
         except _Refused as e:
             report.refused.append(sym)
@@ -181,11 +194,11 @@ def backfill(symbols, store: MarketStore, provider, fetcher, clock, *, days: int
     return report
 
 
-def _backfill_one(sym, store, provider, fetcher, start, tolerance, report, timeframe) -> None:
+def _backfill_one(sym, store, provider, fetcher, start, tolerance, report, timeframe, today) -> None:
     first, last = store.first_bar_ts(sym, timeframe), store.last_bar_ts(sym, timeframe)
     if first is None:
         raise _Refused("no stored bars (use: collect once SYMBOL, which backfills a new symbol)")
-    full = provider.parse_bars(fetcher.fetch(provider.bars_request(sym, timeframe)).text, None)
+    full = provider.parse_bars(fetcher.fetch(_bars_request(provider, sym, timeframe, start, today)).text, None)
     fetched = {b["ts"]: b for b in full}
     if not any(ts < first for ts in fetched):
         return                                  # the provider has nothing older: nothing to add
