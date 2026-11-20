@@ -120,7 +120,16 @@ def _bars(sym, store, provider, fetcher, start, report, timeframe=TIMEFRAME, tod
     last = store.last_bar_ts(sym, timeframe)
     # First fetch: as far back as the backfill window says. Incremental: back to the oldest stored bar, so a provider that
     # reads by range still overlaps the stored history (the re-adjustment check and its rewrite need that).
-    since = start if last is None else store.first_bar_ts(sym, timeframe)
+    first = None if last is None else store.first_bar_ts(sym, timeframe)
+    since = start if last is None else first
+    window = getattr(provider, "incremental_window_days", None)
+    windowed = False
+    if window and last is not None:
+        # Bandwidth: only the last `window` days (before the last stored bar; the +7 margin is added by `_bars_request`).
+        # A re-adjustment shows in that overlap and then costs one full refetch (below).
+        w = (date.fromisoformat(last[:10]) - timedelta(days=int(window))).isoformat()
+        if w > first[:10]:
+            since, windowed = w, True
     text = fetcher.fetch(_bars_request(provider, sym, timeframe, since, today or datetime.now(timezone.utc).date())).text
     if last is None:
         bars = provider.parse_bars(text, start)
@@ -138,6 +147,10 @@ def _bars(sym, store, provider, fetcher, start, report, timeframe=TIMEFRAME, tod
     anchors = store.bars_at(sym, timeframe, {common[0], common[len(common) // 2], common[-1]}) if common else []
     event = _find_readjustment(anchors, fetched, settings.adjust_tolerance(store))
     if event is not None:
+        if windowed:      # the payload was only a window: ONE full-history refetch (the same request a first fetch makes); a failure raises, nothing stored
+            text = fetcher.fetch(_bars_request(provider, sym, timeframe, None, today or datetime.now(timezone.utc).date())).text
+            full = provider.parse_bars(text, None)
+            bars = [b for b in full if b["ts"] >= last]
         oldest = store.first_bar_ts(sym, timeframe)
         rewrite = [b for b in full if b["ts"] >= oldest]       # keeps the window the user's backfill chose
         changed = store.apply_adjustment(sym, timeframe, rewrite, provider.name, event)

@@ -380,6 +380,7 @@ class TiingoProvider:
     quality = "official"
     timeframes = ("1d",)
     range_by_days = True      # the collector passes `days=`: the first fetch asks for the backfill window, later ones overlap the stored bars
+    incremental_window_days = 14      # bandwidth (free plan 1 GB/month): an incremental run reads only the last 14 days, not the whole history
 
     def __init__(self, now=None, token_file=None):
         self._now = now or (lambda: datetime.now(timezone.utc))

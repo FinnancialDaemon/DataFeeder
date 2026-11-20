@@ -552,3 +552,87 @@ def test_the_cli_points_the_provider_at_the_home_of_the_instance(tmp_path):
     home = tmp_path / "otherhome"
     cli._main(["--home", str(home), "--instance", "t", "status"], lambda *_: None)
     assert providers._SECRETS_DIR == home / "secrets"
+
+
+# ---- incremental window (bandwidth): a windowed provider reads only the last days, one full refetch on a split ---------------
+PRE = ([row(d, 100, 100, 100, 100, 10) for d in ("2025-11-03", "2025-12-01")]
+       + [row(f"2026-01-{d:02d}", 100 + d, 100 + d, 100 + d, 100 + d, 10) for d in (2, 5, 6, 7)])
+
+
+def seeded(store, clock, tok):
+    collect(["AAPL"], store, prov(tok), Fetcher({"AAPL": doc(PRE)}), clock, kinds=("bars",))
+    assert len(store.read_bars("AAPL")) == 6
+
+
+class SeqFetcher(Fetcher):
+    """Answers by the requested startDate: the full history for 1970-01-01, the window text otherwise; can fail the full one."""
+    def __init__(self, window, full, fail_full=False):
+        super().__init__({})
+        self.window, self.full, self.fail_full = window, full, fail_full
+
+    def fetch(self, req):
+        self.requests.append(req)
+        if req.params["startDate"] == "1970-01-01":
+            if self.fail_full:
+                raise FeedError("boom")
+            return Response(200, self.full, {})
+        return Response(200, self.window, {})
+
+
+def test_window_attribute_only_on_tiingo():
+    from datafeeder.providers import CboeProvider, YahooEquityProvider
+    assert TiingoProvider.incremental_window_days == 14
+    for cls in (CboeProvider, YahooEquityProvider):
+        assert getattr(cls, "incremental_window_days", None) is None
+
+
+def test_no_split_run_sends_only_the_window_and_stores_new_bars(store, clock, tok):
+    seeded(store, clock, tok)
+    new = PRE + [row("2026-01-08", 120, 120, 120, 120, 10)]
+    f = SeqFetcher(doc(new), doc(new))
+    rep = collect(["AAPL"], store, prov(tok), f, clock, kinds=("bars",))
+    assert rep.ok and rep.new_bars == 1 and rep.adjustments == [], rep.errors
+    assert len(f.requests) == 1
+    # last stored bar 2026-01-07, window 14 days, plus the collector's 7-day margin
+    assert f.requests[0].params["startDate"] == "2025-12-17"
+    assert f.requests[0].params["startDate"] > "1970-01-01"      # far fewer bytes than the full history
+    assert [b["close"] for b in store.read_bars("AAPL")][-1] == 120.0
+
+
+def test_a_split_in_the_stored_history_triggers_exactly_one_full_refetch(store, clock, tok):
+    seeded(store, clock, tok)
+    full = [row(d, 50, 50, 50, 50, 20) for d in ("2025-11-03", "2025-12-01", "2026-01-02", "2026-01-05", "2026-01-06", "2026-01-07")]
+    f = SeqFetcher(doc(full[2:]), doc(full))
+    rep = collect(["AAPL"], store, prov(tok), f, clock, kinds=("bars",))
+    assert rep.ok and len(rep.adjustments) == 1 and rep.adjustments[0].startswith("AAPL x"), rep.errors
+    assert [r.params["startDate"] for r in f.requests] == ["2025-12-17", "1970-01-01"]
+    closes = [b["close"] for b in store.read_bars("AAPL")]
+    assert closes == [50.0] * 6      # rewritten at the new scale (window of the stored history kept)
+
+
+def test_a_failed_refetch_keeps_the_data_and_reports(store, clock, tok):
+    seeded(store, clock, tok)
+    before = [b["close"] for b in store.read_bars("AAPL")]
+    half = [row(d, 50, 50, 50, 50, 20) for d in ("2026-01-05", "2026-01-06", "2026-01-07")]
+    f = SeqFetcher(doc(half), "", fail_full=True)
+    rep = collect(["AAPL"], store, prov(tok), f, clock, kinds=("bars",))
+    assert not rep.ok and any("AAPL bars" in e and "boom" in e for e in rep.errors)
+    assert len(f.requests) == 2 and rep.adjustments == []
+    assert [b["close"] for b in store.read_bars("AAPL")] == before
+
+
+def test_first_fetch_is_unchanged_with_a_window_provider(store, clock, tok):
+    f = Fetcher({"AAPL": doc(PRE)})
+    rep = collect(["AAPL"], store, prov(tok), f, clock, backfill_days=400, kinds=("bars",))
+    assert rep.ok and len(f.requests) == 1
+    assert f.requests[0].params["startDate"] == days_before(407)
+
+
+def test_a_provider_without_the_attribute_still_reads_back_to_the_oldest_bar(store, clock, tok):
+    p = prov(tok)
+    seeded(store, clock, tok)
+    p2 = TiingoProvider(now=p._now, token_file=tok)
+    p2.incremental_window_days = None
+    f = Fetcher({"AAPL": doc(PRE)})
+    collect(["AAPL"], store, p2, f, clock, kinds=("bars",))
+    assert f.requests[0].params["startDate"] == "2025-10-27"      # oldest stored 2025-11-03 minus 7: unchanged behaviour
