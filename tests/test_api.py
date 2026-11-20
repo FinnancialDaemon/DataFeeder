@@ -340,3 +340,33 @@ def test_index_symbols_are_valid_and_unstored_ones_are_empty(env):
     for bad in ("_", "__X", "_ABCDEFG", "_VIX.X", "_V%2FX", "%5F"):
         for path in (f"/v1/bars/{bad}", f"/v1/quotes/{bad}"):
             assert env.get(path)[0] in (422, 404), path
+
+
+def test_stock_quality_ranks_unofficial_and_official_sources(env):
+    """Bars take the worst quality of the providers that have run (QUALITY_RANK), 'n/a' only when none ran."""
+    assert env.get("/v1/bars/NVDA")[1]["quality"] == "n/a"
+    env.store.record_source_health("yahoo_equity", True, "ok", T0)
+    for path in ("/v1/bars/NVDA", "/v1/bars?symbols=NVDA", "/v1/symbols"):
+        assert env.get(path)[1]["quality"] == "unofficial", path
+    env.store.db.execute("DELETE FROM source_health")
+    env.store.record_source_health("tiingo", True, "ok", T0)
+    assert env.get("/v1/bars/NVDA")[1]["quality"] == "official"
+    env.store.record_source_health("cboe", True, "ok", T0)               # delayed ranks worse than official
+    assert env.get("/v1/bars/NVDA")[1]["quality"] == "delayed"
+    env.store.record_source_health("yahoo_equity", True, "ok", T0)       # unofficial ranks worst
+    assert env.get("/v1/bars/NVDA")[1]["quality"] == "unofficial"
+
+
+def test_levels_quality_follows_the_ranking(env):
+    from datafeeder import lists as L, settings
+    A = {"actor": "t", "reason": "t"}
+    prov = [{"name": n, "adapter": n, "hosts": [], "enabled": True} for n in ("tiingo", "yahoo_equity", "cboe")]
+    env.store.set_setting(settings.PROVIDERS_KEY, prov, **A)
+    L.create_list(env.store, "l", **A)
+    L.add_members(env.store, "l", ["AAPL"], **A)
+    seen = {}
+    for name in ("tiingo", "yahoo_equity", "cboe"):
+        L.add_level(env.store, f"lv_{name}", name, "bars", interval_s=60, **A)
+        L.set_list_level(env.store, "l", f"lv_{name}", **A)
+        seen[name] = env.get("/v1/levels")[1]["quality"]
+    assert seen == {"tiingo": "official", "yahoo_equity": "unofficial", "cboe": "delayed"}

@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from datafeeder.config import datafeeder_home
 from datafeeder.errors import FeedError
-from datafeeder.fetch import Request, check_symbol
+from datafeeder.fetch import LARGE_BYTES, Request, check_symbol
 
 EXAMPLE_LABEL = "example, not a recommendation"
 
@@ -413,7 +413,7 @@ class TiingoProvider:
         else:
             start = (self._now().astimezone(timezone.utc).date() - timedelta(days=int(days))).isoformat()
         return Request(f"{TIINGO_URL}/tiingo/daily/{ticker}/prices", {"format": "json", "startDate": start},
-                       self._headers(), retry_rate_limit=False)
+                       self._headers(), retry_rate_limit=False, max_bytes=LARGE_BYTES)
 
     def quote_request(self, symbol: str) -> Request:
         return Request(f"{TIINGO_URL}/iex/{self._ticker(symbol)}", {}, self._headers(), retry_rate_limit=False)
@@ -530,6 +530,7 @@ class EodhdProvider:
     quality = "official"
     timeframes = ("1d",)
     range_by_days = True
+    quotes = False                    # bars only: the collector skips the quote step (not a failure)
     incremental_window_days = 14      # an incremental run reads only the last 14 days (+ the splits since); a split in the overlap = one full refetch
 
     def __init__(self, now=None, token_file=None):
@@ -557,8 +558,9 @@ class EodhdProvider:
         params = {"fmt": "json", "from": start}
         secret = {"api_token": token}
         companions = {} if index else {"splits": Request(f"{EODHD_URL}/splits/{code}", dict(params), secret_params=dict(secret),
-                                                         retry_rate_limit=False)}
-        return Request(f"{EODHD_URL}/eod/{code}", params, secret_params=secret, retry_rate_limit=False, companions=companions, bundle_as="eod")
+                                                         retry_rate_limit=False, max_bytes=LARGE_BYTES)}
+        return Request(f"{EODHD_URL}/eod/{code}", params, secret_params=secret, retry_rate_limit=False, companions=companions, bundle_as="eod",
+                       max_bytes=LARGE_BYTES)
 
     def quote_request(self, symbol: str) -> Request:
         raise FeedError("eodhd gives bars only here (quotes are not implemented); use another provider for quotes")
@@ -613,7 +615,7 @@ class EodhdProvider:
                 continue
             factor = 1.0       # product of the new/old of every split dated AFTER this row
             for d, ratio in ratios:
-                if d > ts:
+                if ts < d <= today:        # a split dated after today (New York) has not happened yet
                     factor *= ratio
             bar = {"ts": ts, "open": o / factor, "high": h / factor, "low": l / factor, "close": c / factor, "volume": v * factor}
             if good_bar(bar):

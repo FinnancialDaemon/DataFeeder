@@ -170,6 +170,10 @@ def test_size_cap_and_network_errors_hide_the_query_string():
     f, _ = fetcher()
     with pytest.raises(FeedError, match="too large"):
         f.fetch(Request("https://x.test/big"))
+    respx.get("https://x.test/big").respond(content=b"x" * 6_000_000)
+    assert len(f.fetch(Request("https://x.test/big", max_bytes=16_000_000)).text) == 6_000_000        # per-request override
+    with pytest.raises(FeedError, match="too large"):
+        f.fetch(Request("https://x.test/big"))
     respx.get("https://x.test/err").mock(side_effect=httpx.ConnectError("boom key=SECRET"))
     with pytest.raises(FeedError) as e:
         f.fetch(Request("https://x.test/err", params={"apikey": "SECRET"}))

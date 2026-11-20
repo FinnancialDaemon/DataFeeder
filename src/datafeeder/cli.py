@@ -72,7 +72,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
             return _mcp(args, instance)
         if cmd == "db":
             return dbcmd.run(args, instance, clock, out)
-        store = dbconfig.open_store(instance, clock, writer=cmd == "collect")
+        seeding = cmd == "lists" and getattr(args, "lists_cmd", None) == "seed" and not args.no_backfill      # seed fetches and writes bars
+        store = dbconfig.open_store(instance, clock, writer=cmd == "collect" or seeding)
         try:
             if cmd == "providers":
                 return _providers(args, store, out)
@@ -700,6 +701,8 @@ def _seed(args, store, clock, fetcher, out):
     out(f"list {name}: " + (f"created with {len(added)} symbols ({lists.EXAMPLE_LABEL}; no level, so not collected on a schedule)"
                             if created else "already exists, left as it is (your edits stay)"))
     if args.no_backfill:
+        if args.provider:
+            out("note: --provider is ignored with --no-backfill (nothing is fetched)")
         return 0
     symbols = [m["symbol"] for m in lists.members(store, name)]
     provider = providers_mod.make_provider(chosen[0]["adapter"])
@@ -1077,7 +1080,7 @@ def build_parser():
     sl = ls.add_parser("set-level", help="assign a list to a level, or 'none'")
     sl.add_argument("name")
     sl.add_argument("level")
-    sd = ls.add_parser("seed", help=f"install a shipped example list ({EXAMPLE_LABEL}: etfs_reference), then backfill its bars and report symbols with none")
+    sd = ls.add_parser("seed", help=f"install a shipped example list ({EXAMPLE_LABEL}: etfs_reference), then backfill its bars (takes the writer lock) and report symbols with none")
     sd.add_argument("name")
     sd.add_argument("--provider", help="the enabled provider to fetch from (needed when several are enabled)")
     sd.add_argument("--days", type=int, help="how far back to fetch (default: all the provider returns)")

@@ -28,7 +28,8 @@ PLACEHOLDER_CONTACT = "noreply@example.com"
 CONTACT_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\Z")
 RETRY_STATUS = {429, 502, 503, 504}
 RETRIES = 3                    # extra attempts, backoff 1s, 2s, 4s (or Retry-After, capped at 30s)
-MAX_BYTES = 5_000_000
+MAX_BYTES = 5_000_000            # default response cap
+LARGE_BYTES = 16_000_000         # per-request cap for a full-history read (Tiingo/EODHD: ~15,000 rows is ~4 MB)
 # httpx logs every request URL at INFO, query string included, and a key-in-the-query API (EODHD) would leak its token there.
 for _name in ("httpx", "httpcore"):
     logging.getLogger(_name).setLevel(logging.WARNING)
@@ -71,6 +72,7 @@ class Request:
     # `bundle_as` is set the fetched Response.text is the JSON object {bundle_as: main text, name: companion text, ...}.
     companions: dict = field(default_factory=dict, repr=False)
     bundle_as: str | None = None
+    max_bytes: int | None = None       # per-request response cap; None = MAX_BYTES
 
 
 @dataclass
@@ -134,9 +136,10 @@ class HttpFetcher:
                 continue
             if r.status_code >= 300:    # redirects are not followed: the allow-list would be bypassed
                 where = urlsplit(r.headers.get("location", "")).hostname if 300 <= r.status_code < 400 else None
-                hint = " (plan or key refused)" if r.status_code in (402, 403) and req.secret_params else ""
+                keyed = bool(req.secret_params or req.headers)      # a key goes in the query or in a header; never named in the text
+                hint = " (plan or key refused)" if r.status_code in (401, 402, 403) and keyed else ""
                 raise FeedError(f"{req.url}: HTTP {r.status_code}" + (f" (redirects to host {where}; not followed)" if where else "") + hint)
-            if len(r.content) > MAX_BYTES:
+            if len(r.content) > (req.max_bytes or MAX_BYTES):
                 raise FeedError(f"{req.url}: response too large")
             if req.bundle_as:
                 parts = {req.bundle_as: r.text}

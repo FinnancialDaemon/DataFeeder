@@ -50,6 +50,7 @@ def cli(inst, *argv, fetcher=None):
 
 def test_seed_constant_is_the_approved_set_and_labelled():
     assert list(lists.EXAMPLE_LISTS["etfs_reference"]["symbols"]) == APPROVED
+    assert len(APPROVED) == 34 and len(lists.EXAMPLE_LISTS["etfs_reference"]["symbols"]) == 34
     assert "example" in lists.EXAMPLE_LISTS["etfs_reference"]["description"].lower()
 
 
@@ -126,3 +127,37 @@ def test_seed_with_the_yahoo_equity_provider(inst):
     assert code == 0, text
     assert len(f.requests) == len(APPROVED) and {r.params["range"] for r in f.requests} == {"5y"}
     assert "2026-01-05" in cli(inst, "bars", "SPY")[1]
+
+
+def test_seed_with_fetch_takes_the_writer_lock_and_without_it_does_not(inst, monkeypatch):
+    from datafeeder import dbconfig
+    asked = []
+    real = dbconfig.open_store
+    monkeypatch.setattr(dbconfig, "open_store", lambda *a, **k: (asked.append(k.get("writer")), real(*a, **k))[1])
+    cli(inst, "providers", "enable", "cboe")
+    cli(inst, "lists", "seed", "etfs_reference", fetcher=Fetcher())
+    cli(inst, "lists", "seed", "etfs_reference", "--no-backfill")
+    cli(inst, "lists", "show", "etfs_reference")
+    assert asked[-3:] == [True, False, False]
+
+
+def test_seed_refuses_when_the_writer_lock_is_held(inst, monkeypatch):
+    from datafeeder import dbconfig
+    from datafeeder.errors import ConfigError
+
+    def locked(*a, **k):
+        if k.get("writer"):
+            raise ConfigError("only one writer")
+        return real(*a, **k)
+    real = dbconfig.open_store
+    monkeypatch.setattr(dbconfig, "open_store", locked)
+    f = Fetcher()
+    code, text = cli(inst, "lists", "seed", "etfs_reference", fetcher=f)
+    assert code != 0 and "only one writer" in text and f.calls == []
+
+
+def test_seed_no_backfill_notes_an_ignored_provider(inst):
+    code, text = cli(inst, "lists", "seed", "etfs_reference", "--no-backfill", "--provider", "cboe")
+    assert code == 0 and "--provider is ignored" in text
+    code, text = cli(inst, "lists", "seed", "etfs_reference", "--no-backfill")
+    assert "ignored" not in text

@@ -636,3 +636,18 @@ def test_a_provider_without_the_attribute_still_reads_back_to_the_oldest_bar(sto
     f = Fetcher({"AAPL": doc(PRE)})
     collect(["AAPL"], store, p2, f, clock, kinds=("bars",))
     assert f.requests[0].params["startDate"] == "2025-10-27"      # oldest stored 2025-11-03 minus 7: unchanged behaviour
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_tiingo_key_refusal_has_the_hint_without_the_token(tok, status):
+    f = fetcher_for(lambda r: httpx.Response(status, text="no"), [])
+    with pytest.raises(FeedError, match=f"HTTP {status}.*plan or key refused") as e:
+        f.fetch(prov(tok).quote_request("AAPL"))
+    assert SECRET not in str(e.value)
+
+
+def test_tiingo_history_payload_over_5mb_passes_with_the_override(tok):
+    f = fetcher_for(lambda r: httpx.Response(200, text="[" + " " * 6_000_000 + "]"), [])
+    assert f.fetch(prov(tok).bars_request("AAPL", days=None)).text
+    with pytest.raises(FeedError, match="too large"):
+        f.fetch(Request("https://other.example/x"))

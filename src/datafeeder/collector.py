@@ -68,7 +68,8 @@ def collect(symbols, store: MarketStore, provider, fetcher, clock, *, backfill_d
         failed = False
         steps = (("bars", lambda: _bars(sym, store, provider, fetcher, start, report, timeframe, now.date())),
                  ("quote", lambda: _quote(sym, store, provider, fetcher, now, report)))
-        todo = [s for s in steps if s[0] in kinds and sym not in skip.get(s[0], ())]
+        todo = [s for s in steps if s[0] in kinds and sym not in skip.get(s[0], ())
+                and (s[0] != "quote" or getattr(provider, "quotes", True))]      # a bars-only provider (eodhd) has no quote step
         if not todo:
             continue
         for what, step in todo:

@@ -348,8 +348,8 @@ class FeederApp:
 
     # ---- handlers ---------------------------------------------------------------------------------
     def _quality(self, source=None) -> str:
-        """"delayed" when the data comes from a delayed provider. A quote knows its source; bars do not store one, so
-        they take the quality of the providers that have run (any delayed one makes the answer "delayed")."""
+        """"The quality of the data. A quote knows its source; bars do not store one, so they take the worst quality (QUALITY_RANK:
+        unofficial over delayed over official/n/a) of the providers that have run; "n/a" when none has."""
         if source is not None:
             return quality_of(source)
         names = {r["source"] for r in self.ctx.store.source_health()}
@@ -359,7 +359,7 @@ class FeederApp:
             adapter = lists_mod.provider_adapter(self.ctx.store, level["provider"]) if level else None
             if adapter:
                 qualities.add(quality_of(adapter))
-        return "delayed" if "delayed" in qualities else "n/a"
+        return _worst(sorted(qualities))      # QUALITY_RANK: worst wins; "n/a" only when no provider has run
 
     def _future_quality(self, stored: str) -> str:
         """Quality of a futures symbol's data: its provider's, never better than `unofficial` when the provider is unknown."""
@@ -504,7 +504,7 @@ class FeederApp:
         qualities = {v["quality"] for v in views if v["collecting"]}
         return {"levels": views, "legacy_watchlist": [m["symbol"] for m in lists_mod.members(store, lists_mod.LEGACY)],
                 "warnings": lists_mod.overlap_warnings(store),
-                "quality": "delayed" if "delayed" in qualities else "n/a"}
+                "quality": _worst(sorted(qualities))}
 
 
 # ---- HTTP server ---------------------------------------------------------------------------------------

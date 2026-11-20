@@ -623,3 +623,51 @@ def test_window_attribute_still_only_on_the_windowed_adapters():
     from datafeeder.providers import CboeProvider, YahooEquityProvider
     for cls in (CboeProvider, YahooEquityProvider):
         assert getattr(cls, "incremental_window_days", None) is None
+
+
+# ---- review fixes (2026-11-20) -------------------------------------------------------------------------------------------
+def test_a_future_dated_split_is_ignored_but_a_split_dated_today_counts(tok):
+    p = prov(tok, now=at(2026, 1, 9, 12))
+    p.bars_request("AAPL")
+    rs = [row("2026-01-07", 100, 100, 100, 100, 10), row("2026-01-08", 100, 100, 100, 100, 10)]
+    out = p.parse_bars(env(rs, splits(("2026-02-01", "4/1"))))      # announced for the future: no bar is adjusted yet
+    assert [b["close"] for b in out] == [100.0, 100.0]
+    out = p.parse_bars(env(rs, splits(("2026-01-09", "2/1"), ("2026-02-01", "4/1"))))      # today's is valid, the future one is not
+    assert [b["close"] for b in out] == [50.0, 50.0]
+
+
+def test_collect_with_eodhd_stores_bars_and_reports_no_failure(tok, tmp_path):
+    from datafeeder.fetch import Response
+    from datafeeder.store import MarketStore
+    calls = []
+
+    class F:
+        def fetch(self, req):
+            calls.append(req.url)
+            return Response(200, env(), {})
+
+    clock = FakeClock(at(2026, 1, 9, 12)())
+    store = MarketStore(tmp_path / "m.db", clock)
+    rep = collect(["AAPL"], store, prov(tok), F(), clock)
+    assert rep.symbols_failed == 0 and rep.symbols_ok == 1 and not rep.errors and rep.new_bars > 0
+    assert calls and all("/iex/" not in u and "quote" not in u for u in calls)
+    store.close()
+
+
+def test_eodhd_declares_no_quotes_others_default_to_quotes():
+    assert EodhdProvider.quotes is False
+    assert all(getattr(c, "quotes", True) for n, c in providers.ADAPTERS.items() if n != "eodhd")
+
+
+def test_401_has_the_key_refused_hint_without_the_token(tok):
+    with pytest.raises(FeedError, match="HTTP 401.*plan or key refused") as e:
+        fetcher_for(lambda r: httpx.Response(401, text="Unauthorized"), []).fetch(prov(tok).bars_request("AAPL"))
+    assert SECRET not in str(e.value) and "api_token" not in str(e.value)
+
+
+def test_large_history_payload_passes_for_eodhd_requests_only(tok):
+    big = "[" + " " * 6_000_000 + "]"
+    f = fetcher_for(lambda r: httpx.Response(200, text=big), [])
+    assert f.fetch(prov(tok).bars_request("_VIX")).text            # index: one call, the override applies
+    with pytest.raises(FeedError, match="too large"):
+        f.fetch(Request("https://other.example/x"))
