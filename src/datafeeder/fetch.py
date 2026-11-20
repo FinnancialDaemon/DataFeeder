@@ -5,6 +5,8 @@ decides which hosts may be fetched; nothing is allowed by default), retries with
 no redirect following (a redirect would bypass the allow-list). Ported from the trading system's price providers
 (`trading.feeds.providers`, read-only reference) without the news and filings parts.
 """
+import json
+import logging
 import math
 import os
 import re
@@ -27,6 +29,9 @@ CONTACT_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+
 RETRY_STATUS = {429, 502, 503, 504}
 RETRIES = 3                    # extra attempts, backoff 1s, 2s, 4s (or Retry-After, capped at 30s)
 MAX_BYTES = 5_000_000
+# httpx logs every request URL at INFO, query string included, and a key-in-the-query API (EODHD) would leak its token there.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 
 def valid_contact(value) -> bool:
@@ -60,6 +65,12 @@ class Request:
     params: dict = field(default_factory=dict)
     headers: dict = field(default_factory=dict, repr=False)     # may carry a secret (an Authorization header): never in a repr
     retry_rate_limit: bool = True      # False: HTTP 429 is a clear error at once, no backoff and no retry (a quota-limited API)
+    # An API that only takes its key as a query parameter: sent with every call, never in a repr, an error or a log.
+    secret_params: dict = field(default_factory=dict, repr=False)
+    # Extra GETs a single answer needs (EODHD: the splits list beside the bars). `companions` maps a name to a Request; when
+    # `bundle_as` is set the fetched Response.text is the JSON object {bundle_as: main text, name: companion text, ...}.
+    companions: dict = field(default_factory=dict, repr=False)
+    bundle_as: str | None = None
 
 
 @dataclass
@@ -102,7 +113,7 @@ class HttpFetcher:
                 self._sleep(wait)
             self._last[host] = time.monotonic()
             try:
-                r = self.client.get(req.url, params=req.params or None, headers=req.headers or None)
+                r = self.client.get(req.url, params={**req.params, **req.secret_params} or None, headers=req.headers or None)
             except httpx.TimeoutException as e:
                 if attempt < RETRIES:
                     self._sleep(2.0 ** attempt)
@@ -123,8 +134,14 @@ class HttpFetcher:
                 continue
             if r.status_code >= 300:    # redirects are not followed: the allow-list would be bypassed
                 where = urlsplit(r.headers.get("location", "")).hostname if 300 <= r.status_code < 400 else None
-                raise FeedError(f"{req.url}: HTTP {r.status_code}" + (f" (redirects to host {where}; not followed)" if where else ""))
+                hint = " (plan or key refused)" if r.status_code in (402, 403) and req.secret_params else ""
+                raise FeedError(f"{req.url}: HTTP {r.status_code}" + (f" (redirects to host {where}; not followed)" if where else "") + hint)
             if len(r.content) > MAX_BYTES:
                 raise FeedError(f"{req.url}: response too large")
+            if req.bundle_as:
+                parts = {req.bundle_as: r.text}
+                for name, extra in req.companions.items():
+                    parts[name] = self.fetch(extra).text
+                return Response(r.status_code, json.dumps(parts), dict(r.headers))
             return Response(r.status_code, r.text, dict(r.headers))
         raise FeedError(f"{req.url}: gave up")

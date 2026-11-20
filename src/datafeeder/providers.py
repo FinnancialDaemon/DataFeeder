@@ -349,11 +349,11 @@ def set_secrets_dir(path) -> None:
     _SECRETS_DIR = path
 
 
-def read_tiingo_token(path=None) -> str:
-    """The key in `<home>/secrets/tiingo.token`: a regular file, mode 600 (group/other access refused, as for the sink token), one
+def _read_secret_token(kind: str, filename: str, path=None) -> str:
+    """The key in `<home>/secrets/<filename>`: a regular file, mode 600 (group/other access refused, as for the sink token), one
     printable line. Read at every request, never kept. Errors name the file and never contain its content."""
-    path = path or (_SECRETS_DIR if _SECRETS_DIR is not None else datafeeder_home() / "secrets") / TIINGO_TOKEN_FILE
-    where = f"the tiingo token file {path}"
+    path = path or (_SECRETS_DIR if _SECRETS_DIR is not None else datafeeder_home() / "secrets") / filename
+    where = f"the {kind} token file {path}"
     try:
         st = os.stat(path)
     except OSError:
@@ -371,6 +371,10 @@ def read_tiingo_token(path=None) -> str:
     if not token or len(token) > _TIINGO_TOKEN_MAX or not _TIINGO_TOKEN_RE.match(token):
         raise FeedError(f"{where} must hold exactly one token on one line")
     return token
+
+
+def read_tiingo_token(path=None) -> str:
+    return _read_secret_token("tiingo", TIINGO_TOKEN_FILE, path)
 
 
 class TiingoProvider:
@@ -479,6 +483,144 @@ class TiingoProvider:
                 "bid": None, "ask": None, "volume": _num(q.get("volume")), "prev_close": _num(q.get("prevClose"))}
 
 
+# ---- EODHD: US stocks, ETFs and index series, daily bars (official paid API; the key is a secret IN THE URL) ------------------
+# Shapes probed live 2026-11-20 with a paid key (not by this repo's tests): GET https://eodhd.com/api/eod/{CODE}?api_token=KEY&fmt=json
+# &from=YYYY-MM-DD answers a JSON list of {date 'YYYY-MM-DD', open, high, low, close, adjusted_close, volume}. open/high/low/close are
+# RAW; `adjusted_close` is split AND dividend adjusted and is never used (the store wants split-adjusted only, like Cboe). The adapter
+# computes split-adjusted prices from the raw rows and GET /api/splits/{CODE}?api_token=KEY&fmt=json&from=... -> [{date, split
+# 'new/old'}]: price / P, volume * P, P = product of new/old of every split dated AFTER the row. Indexes (`_VIX` -> `VIX.INDX`) have no
+# splits and no second call. The auth is the `api_token` query parameter, so the token is a `Request.secret_params` entry (hidden from
+# repr, never in an error) and the httpx request log is silenced in fetch.py. Two calls per stock (eod + splits) are bundled by the
+# fetcher (`Request.companions`) into one text {"eod": ..., "splits": ...} that `parse_bars` reads. Plan limits (user's): 100,000 calls/day,
+# 1,000/min, 1 call per request. Bars only: quotes (/real-time, delayed, shape not verified), intraday, news and fundamentals are not here.
+EODHD_HOST = "eodhd.com"
+EODHD_URL = f"https://{EODHD_HOST}/api"
+EODHD_TOKEN_FILE = "eodhd.token"
+EODHD_FIRST_START = "1990-01-01"        # verified: one request from here returns the whole history (XLK from 1998, VIX from 1990)
+_EODHD_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+_EODHD_SPLIT_RE = re.compile(r"^(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)\Z")
+_EODHD_INDEX_RE = re.compile(r"^_([A-Z]{1,6})\Z")
+
+
+def read_eodhd_token(path=None) -> str:
+    return _read_secret_token("eodhd", EODHD_TOKEN_FILE, path)
+
+
+def _eodhd_date(value) -> str:
+    try:
+        if isinstance(value, str) and _EODHD_DATE_RE.match(value):
+            return datetime.strptime(value, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        pass
+    raise FeedError("eodhd gave a date in an unexpected format; refusing to store it")
+
+
+def _eodhd_json(text, what):
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        raise FeedError(f"unreadable eodhd {what}") from None
+
+
+class EodhdProvider:
+    """Daily bars for US stocks, ETFs and index series (`_VIX`) from EODHD (see the block comment above). Refuses futures-form
+    symbols; quotes are not implemented. The bar still in progress (dated today in New York before 16:30; EODHD's index series
+    includes it) is dropped, as `yahoo_equity` and `tiingo` do."""
+    name = "eodhd"
+    quality = "official"
+    timeframes = ("1d",)
+    range_by_days = True
+    incremental_window_days = 14      # an incremental run reads only the last 14 days (+ the splits since); a split in the overlap = one full refetch
+
+    def __init__(self, now=None, token_file=None):
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._token_file = token_file
+        self._index = False      # whether the last request was an index (an index answer has no splits part)
+
+    def _code(self, symbol: str) -> tuple[str, bool]:
+        from datafeeder import futures      # lazy: futures imports this module
+        if futures.parse(symbol) is not None:
+            raise FeedError(f"eodhd serves stocks, ETFs and indices only, not the futures symbol {symbol!r}")
+        s = check_symbol(symbol)
+        m = _EODHD_INDEX_RE.match(s)
+        if m:
+            return f"{m.group(1)}.INDX", True
+        return f"{s.replace('.', '-')}.US", False       # class shares: BRK.B -> BRK-B.US (unverified)
+
+    def bars_request(self, symbol: str, timeframe: str = "1d", days: int | None = None) -> Request:
+        if timeframe not in self.timeframes:
+            raise FeedError(f"eodhd gives no {timeframe} bars here")
+        code, index = self._code(symbol)
+        token = read_eodhd_token(self._token_file)
+        self._index = index
+        start = EODHD_FIRST_START if days is None else (self._now().astimezone(timezone.utc).date() - timedelta(days=int(days))).isoformat()
+        params = {"fmt": "json", "from": start}
+        secret = {"api_token": token}
+        companions = {} if index else {"splits": Request(f"{EODHD_URL}/splits/{code}", dict(params), secret_params=dict(secret),
+                                                         retry_rate_limit=False)}
+        return Request(f"{EODHD_URL}/eod/{code}", params, secret_params=secret, retry_rate_limit=False, companions=companions, bundle_as="eod")
+
+    def quote_request(self, symbol: str) -> Request:
+        raise FeedError("eodhd gives bars only here (quotes are not implemented); use another provider for quotes")
+
+    def parse_quote(self, text: str) -> dict:
+        raise FeedError("eodhd gives bars only here (quotes are not implemented)")
+
+    @staticmethod
+    def _ratios(raw) -> list[tuple[str, float]]:
+        payload = _eodhd_json(raw, "splits") if isinstance(raw, str) else raw
+        if not isinstance(payload, list):
+            raise FeedError("unreadable eodhd splits (not a list)")
+        out = []
+        for r in payload:
+            if not isinstance(r, dict) or "date" not in r or "split" not in r:
+                raise FeedError("unreadable eodhd splits (a row lacks date or split); refusing to store the data")
+            m = _EODHD_SPLIT_RE.match(r["split"]) if isinstance(r["split"], str) else None
+            new, old = (float(m.group(1)), float(m.group(2))) if m else (0.0, 0.0)
+            if not m or not (new > 0 and old > 0 and math.isfinite(new) and math.isfinite(old)):
+                raise FeedError("eodhd gave an unusable split ratio; cannot split-adjust, refusing to store the data")
+            out.append((_eodhd_date(r["date"]), new / old))
+        return sorted(out)
+
+    def parse_bars(self, text: str, since: str | None = None) -> list[dict]:
+        env = _eodhd_json(text, "price data")
+        if not isinstance(env, dict) or not isinstance(env.get("eod"), str):
+            raise FeedError("unreadable eodhd price data (expected the fetcher's bundle)")
+        payload = _eodhd_json(env["eod"], "price data")
+        if not isinstance(payload, list):
+            raise FeedError("unreadable eodhd price data (not a list)")
+        raw_splits = env.get("splits")
+        if raw_splits is None and not self._index:
+            raise FeedError("eodhd answer lacks the splits part; cannot split-adjust a stock, refusing to store the data")
+        ratios = self._ratios(raw_splits) if raw_splits is not None else []
+        parsed = []
+        for r in payload:
+            if not isinstance(r, dict):
+                raise FeedError("unreadable eodhd price data (a row is not an object)")
+            missing = [k for k in ("date", "open", "high", "low", "close", "volume") if k not in r]
+            if missing:
+                raise FeedError(f"eodhd price data lacks the field {missing[0]!r} (expected date, open, high, low, close, volume); "
+                                "refusing to store it")
+            parsed.append((_eodhd_date(r["date"]), r["open"], r["high"], r["low"], r["close"], r["volume"]))
+        now = self._now().astimezone(_NY)
+        today = now.date().isoformat()
+        session_over = (now.hour, now.minute) >= YAHOO_SESSION_DONE
+        bars = {}
+        for ts, o, h, l, c, v in parsed:
+            if not all(_is_num(x) and math.isfinite(x) for x in (o, h, l, c, v)):
+                continue       # a null or non-finite field: the bar is skipped, not trusted
+            if (since and ts < since) or (ts == today and not session_over):
+                continue
+            factor = 1.0       # product of the new/old of every split dated AFTER this row
+            for d, ratio in ratios:
+                if d > ts:
+                    factor *= ratio
+            bar = {"ts": ts, "open": o / factor, "high": h / factor, "low": l / factor, "close": c / factor, "volume": v * factor}
+            if good_bar(bar):
+                bars[ts] = bar
+        return [bars[k] for k in sorted(bars)]
+
+
 def _is_num(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool)
 
@@ -491,15 +633,16 @@ def _tz(meta: dict):
         return timezone(timedelta(seconds=offset)) if _is_num(offset) else timezone.utc
 
 
-ADAPTERS = {"cboe": CboeProvider, "yahoo": YahooFrontProvider, "yahoo_equity": YahooEquityProvider, "tiingo": TiingoProvider}
+ADAPTERS = {"cboe": CboeProvider, "yahoo": YahooFrontProvider, "yahoo_equity": YahooEquityProvider, "tiingo": TiingoProvider, "eodhd": EodhdProvider}
 # Shipped examples (example, not a recommendation). Nothing is enabled until the user adopts one with an interval.
 EXAMPLE_PROVIDERS = (
     {"name": "cboe", "adapter": "cboe", "hosts": [CBOE_HOST], "quality": "delayed"},
     {"name": "yahoo", "adapter": "yahoo", "hosts": [YAHOO_HOST], "quality": "unofficial"},
     {"name": "yahoo_equity", "adapter": "yahoo_equity", "hosts": [YAHOO_HOST], "quality": "unofficial"},
     {"name": "tiingo", "adapter": "tiingo", "hosts": [TIINGO_HOST], "quality": "official"},
+    {"name": "eodhd", "adapter": "eodhd", "hosts": [EODHD_HOST], "quality": "official"},
 )
-EXAMPLE_ALLOWED_DOMAINS = (CBOE_HOST, YAHOO_HOST, TIINGO_HOST)
+EXAMPLE_ALLOWED_DOMAINS = (CBOE_HOST, YAHOO_HOST, TIINGO_HOST, EODHD_HOST)
 
 
 def make_provider(adapter: str) -> Provider:
