@@ -531,12 +531,14 @@ class EodhdProvider:
     timeframes = ("1d",)
     range_by_days = True
     quotes = False                    # bars only: the collector skips the quote step (not a failure)
+    supports_lookup_quote = True      # ONLY the one-time `datafeeder lookup` reads /real-time; the scheduled path never does
     incremental_window_days = 14      # an incremental run reads only the last 14 days (+ the splits since); a split in the overlap = one full refetch
 
     def __init__(self, now=None, token_file=None):
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._token_file = token_file
         self._index = False      # whether the last request was an index (an index answer has no splits part)
+        self._asked_code = None  # the code of the last lookup quote request (the answer must name the same instrument)
 
     def _code(self, symbol: str) -> tuple[str, bool]:
         from datafeeder import futures      # lazy: futures imports this module
@@ -564,6 +566,45 @@ class EodhdProvider:
 
     def quote_request(self, symbol: str) -> Request:
         raise FeedError("eodhd gives bars only here (quotes are not implemented); use another provider for quotes")
+
+    def lookup_quote_request(self, symbol: str) -> Request:
+        """The quote of the one-time lookup (`datafeeder lookup`): GET /api/real-time/{CODE}. Delayed (US stocks about 15 minutes)."""
+        code, index = self._code(symbol)
+        token = read_eodhd_token(self._token_file)
+        self._asked_code, self._index = code, index
+        return Request(f"{EODHD_URL}/real-time/{code}", {"fmt": "json"}, secret_params={"api_token": token}, retry_rate_limit=False)
+
+    def parse_lookup_quote(self, text: str) -> dict:
+        """Shape probed live 2026-11-20: {code, timestamp (epoch s), gmtoffset, open, high, low, close, volume, previousClose, change,
+        change_p}. Strict: a finite price above 0, an integer epoch timestamp, a finite volume and previousClose when present; anything
+        else, or an answer for another instrument, is refused (nothing stored). An index has no volume (EODHD says 0): stored as None."""
+        q = _eodhd_json(text, "quote")
+        if not isinstance(q, dict):
+            raise FeedError("unreadable eodhd quote (not an object)")
+        if self._asked_code is not None and q.get("code") != self._asked_code:
+            raise FeedError(f"eodhd answered for {str(q.get('code'))[:20]!r}, asked for {self._asked_code}; refusing to label the data")
+        price, stamp = q.get("close"), q.get("timestamp")
+        if not _is_num(price) or not math.isfinite(price) or price <= 0:
+            raise FeedError("eodhd quote has no usable price")
+        if not isinstance(stamp, int) or isinstance(stamp, bool) or stamp <= 0:
+            raise FeedError("eodhd quote has no usable timestamp")
+        try:
+            when = datetime.fromtimestamp(stamp, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            raise FeedError("eodhd quote has no usable timestamp") from None
+        out = {}
+        for key, name, low in (("volume", "volume", 0), ("previousClose", "prev_close", 0)):
+            v = q.get(key)
+            if v is None:
+                out[name] = None
+            elif not _is_num(v) or not math.isfinite(v) or v < low or (key == "previousClose" and v <= 0):
+                raise FeedError(f"eodhd quote has an unusable {key}; refusing to store it")
+            else:
+                out[name] = float(v)
+        if self._index:
+            out["volume"] = None
+        return {"ts": when.isoformat(timespec="seconds"), "source": self.name, "price": float(price), "bid": None, "ask": None,
+                "volume": out["volume"], "prev_close": out["prev_close"]}
 
     def parse_quote(self, text: str) -> dict:
         raise FeedError("eodhd gives bars only here (quotes are not implemented)")

@@ -40,6 +40,7 @@ TOOLS = (
     Tool("get_list", "/v1/lists/{name}"),
     Tool("list_levels", "/v1/levels"),
     Tool("list_futures", "/v1/futures"),
+    Tool("list_lookups", "/v1/lookup"),
     Tool("get_datafeeder_health", "/v1/health"),
 )
 BY_NAME = {t.name: t for t in TOOLS}
@@ -225,6 +226,12 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
         (the reply says which one) and is NOT a continuous series. Futures data is `unofficial` or `delayed`, never real time and not
         for execution. Returns JSON text."""
         return go("list_futures")
+
+    @server.tool()
+    def list_lookups() -> str:
+        """Symbols the person fetched ONCE with `datafeeder lookup` (not in any list or level): last_bar, looked_up_at,
+        maintained=false (nobody refreshes them), delayed quotes. Read their bars with get_bars. Starting a lookup is CLI-only."""
+        return go("list_lookups")
 
     @server.tool()
     def get_datafeeder_health() -> str:

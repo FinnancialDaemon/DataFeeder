@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from datafeeder import futures as futures_mod
 from datafeeder import lists as lists_mod
+from datafeeder import lookup as lookup_mod
 from datafeeder.auth import AuthStore
 from datafeeder.clock import Clock
 from datafeeder.errors import AuthError, ConfigError
@@ -153,6 +154,7 @@ ROUTES = (        # all GET: the API has no write route
     _route("GET", f"{P}/lists/{{name}}", "list_one", SCOPE),
     _route("GET", f"{P}/levels", "levels", SCOPE),
     _route("GET", f"{P}/futures", "futures", SCOPE),
+    _route("GET", f"{P}/lookup", "lookups", SCOPE),
 )
 QUALITY_RANK = {"realtime": 0, "official": 1, "n/a": 1, "delayed": 2, "unofficial": 3}     # worst wins when one answer mixes sources
 
@@ -468,6 +470,16 @@ class FeederApp:
         if futures_mod.is_future(stored):
             quality = _futures_quality(quality)
         return {**({"symbol": symbol, **extra} if extra else {}), "quote": {k: q.get(k) for k in QUOTE_FIELDS}, "quality": quality}
+
+    def _h_lookups(self, params, query):
+        """The symbols fetched once by `datafeeder lookup` (the CLI does the fetching; this route only lists them): each with
+        `last_bar`, `looked_up_at` and `maintained: false`; their quote is delayed."""
+        _unknown(query, set())
+        store = self.ctx.store
+        rows = lookup_mod.list_adhoc(store)
+        qualities = [quality_of(lists_mod.provider_adapter(store, r["provider"]) or "") for r in rows] + (["delayed"] if rows else [])
+        return {"lookups": rows, "note": lookup_mod.DELAYED_NOTE + "; one-time retrievals, not maintained",
+                "quality": _worst(qualities)}
 
     def _h_futures(self, params, query):
         """The futures configuration the person set at the CLI, with each root's collected contracts and today's front contract."""

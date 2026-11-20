@@ -165,6 +165,27 @@ putting it in `ADAPTERS`; nothing else changes. `cboe` (stocks), `yahoo` (future
   `cdn-api.cboe.com`, so the adapter uses the new host directly and the user allows `cdn-api.cboe.com`. Redirects are
   deliberately not followed (they would bypass the allow-list); a 3xx error names the redirect target host.
 
+## One-time ticker lookup (2026-11-20; `lookup.py`, `datafeeder lookup`)
+`datafeeder lookup SYMBOL [--days N] [--provider NAME]` is ONE explicit retrieval of the current quote and the history, written to the
+database. It is not a subscription: the symbol joins no list or level, the legacy watchlist is untouched, the scheduler and
+`collect once` never pick it up, and no event-sink fact is queued. Default history = everything the provider returns, `--days N`
+narrows it; default provider `eodhd` (any adapter name; the provider need not be enabled; the stored domain allow-list still applies).
+- **Quote:** `EodhdProvider.lookup_quote_request` (`GET /api/real-time/{CODE}`, flag `supports_lookup_quote`; the scheduled path keeps
+  `quotes = False`). DELAYED (US stocks about 15 minutes): stored with source `eodhd`, reported as delayed everywhere, never execution
+  grade. Strict parser: finite price above 0, integer epoch timestamp, the answer must name the asked code; an index has no volume
+  (stored NULL). Malformed = refused, nothing stored. Shape probed live by the user 2026-11-20; this repo never ran it.
+- **Bars:** the collector's own incremental path (`collector._bars`), so a same-provider re-lookup is idempotent and a split in the
+  overlap triggers the usual re-adjustment rewrite. Bars are keyed without a provider, so the lookup refuses to write bars (quote only,
+  reason reported) when another provider already holds bars for the symbol, or it is an active list member or on the legacy watchlist.
+- **Table `adhoc_symbols`** (both backends, in `db migrate`): symbol, provider, first/last_lookup_at, lookups, bars_first/last, requests,
+  `owns_bars` (1 only when the lookup created the bars; sticky). `GET /v1/lookup` and the MCP tool `list_lookups` list them with
+  `last_bar`, `looked_up_at`, live `maintained`. There is NO REST/MCP way to start a lookup (the API stays read-only).
+- **Purge:** `datafeeder lookup purge SYMBOL... [--dry-run|--yes]` (flags after the symbols): without `--yes` it only prints the counts.
+  Deletes only for symbols in `adhoc_symbols` and not maintained by a list or the watchlist; bars, `bars_log` and adjustment events only
+  when `owns_bars`; quotes only of the lookup's provider; one `lists_history` row per symbol (subject `lookup:SYMBOL`). `lookup list`
+  shows the ad-hoc symbols. `list` and `purge` are verbs only in lowercase as the first word.
+- 401/402/403 give the existing "plan or key refused" text plus a hint that the subscription may have lapsed; the token is never in output.
+
 ## Fetching (`fetch.py`)
 `HttpFetcher`: GET only, **domain allow-list** (exact host match, case-insensitive, nothing allowed by default; refused before
 any request with a message saying how to allow it), User-Agent with the user's contact, retries with backoff 1s/2s/4s and

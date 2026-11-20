@@ -216,6 +216,24 @@ One list. Optional `history=true|false` (default false; anything else is 422). 4
 `symbols` are the active members. `members` has the same active ones; with `history=true` it also lists members that were
 removed (`removed_at` set), oldest first per symbol, so you can see when a symbol entered and left a list.
 
+### GET /v1/lookup
+
+The symbols the person fetched **once** with `datafeeder lookup SYMBOL` (CLI only: there is no write route and no REST way to start a
+lookup). They are in no list or level and are never collected on a schedule. No parameters.
+
+```json
+{"lookups": [{"symbol": "AAPL", "provider": "eodhd", "first_lookup_at": "...", "last_lookup_at": "...", "looked_up_at": "...",
+              "lookups": 1, "requests": 3, "bars_first": "1990-01-02", "bars_last": "2026-11-19", "last_bar": "2026-11-19",
+              "owns_bars": true, "maintained": false, "quote_delayed": true,
+              "last_quote": {"ts": "...", "source": "eodhd", "price": 344.61}}],
+ "note": "delayed (US stocks about 15 minutes), not real time, not for execution; one-time retrievals, not maintained", "quality": "delayed"}
+```
+
+`maintained` is live: `false` while nothing refreshes the symbol, `true` (with `maintained_by`) once a list or the watchlist collects it. Compare `last_bar` and `looked_up_at` with today before using ad-hoc symbols.
+`last_bar` is read live from the stored bars; `bars_first`/`bars_last` are `null` when the bars are not the lookup's own (another
+provider or a list already held them: the lookup then wrote only the quote). Read the data with `/v1/bars/{symbol}` and
+`/v1/quotes/{symbol}`; the quote is delayed. `quality` is at least `delayed` whenever any row exists.
+
 ### GET /v1/levels
 
 The collection levels (data granularities) and, for each, what is collected. No parameters.

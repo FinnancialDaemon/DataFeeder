@@ -28,6 +28,8 @@ MARKET = {
     "lists_history": (("id", "at", "actor", "reason", "subject", "old_value", "new_value"), "id"),
     "outbox": (("id", "kind", "subject", "ref", "event_time", "payload", "created_at"), "id"),
     "sink_state": (("key", "value"), "key"),
+    "adhoc_symbols": (("symbol", "provider", "first_lookup_at", "last_lookup_at", "lookups", "bars_first", "bars_last", "requests",
+                       "owns_bars"), "symbol"),
 }
 AUTH = {
     "tokens": (("id", "name", "scopes", "secret_hash", "prev_hash", "prev_valid_until", "created_at", "expires_at",

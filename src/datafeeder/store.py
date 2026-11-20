@@ -90,6 +90,12 @@ CREATE TABLE IF NOT EXISTS outbox (
     event_time TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (kind, subject, ref)
 );
 CREATE TABLE IF NOT EXISTS sink_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- Symbols fetched ONCE by `datafeeder lookup` (lookup.py): never in a list or level, never collected on a schedule. `owns_bars` = 1
+-- when the lookup created the bars (a purge deletes them only then); bars_first/last are NULL when it did not.
+CREATE TABLE IF NOT EXISTS adhoc_symbols (
+    symbol TEXT PRIMARY KEY, provider TEXT NOT NULL, first_lookup_at TEXT NOT NULL, last_lookup_at TEXT NOT NULL,
+    lookups INTEGER NOT NULL, bars_first TEXT, bars_last TEXT, requests INTEGER NOT NULL, owns_bars INTEGER NOT NULL DEFAULT 0
+);
 """
 # Newest quote per symbol (ties on ts: the smaller source name, as `last_quote` always chose). Plain SQL for both backends.
 LATEST_QUOTE_FILL = (
@@ -106,7 +112,7 @@ QUOTE_FIELDS = ("symbol", "ts", "source", "price", "bid", "ask", "volume", "prev
 
 
 TABLES = ("bars", "quotes", "source_health", "settings", "settings_history", "bars_log", "adjustment_events", "levels",
-          "lists", "list_members", "lists_history", "outbox", "sink_state")
+          "lists", "list_members", "lists_history", "outbox", "sink_state", "adhoc_symbols")
 
 
 def _table(name: str) -> str:
@@ -497,7 +503,21 @@ class MarketStore:
 
     # event sink: outbox and counters (sink.py holds the rules) ------------------------------------------------
     def _sink_on(self) -> bool:
-        return bool(self.get_setting(sink.URL_KEY))
+        return not self._quiet and bool(self.get_setting(sink.URL_KEY))
+
+    _quiet = False
+
+    def no_events(self):
+        """Context manager: writes inside it queue no event-sink facts (a one-time lookup is not news; see lookup.py)."""
+        store = self
+
+        class _Quiet:
+            def __enter__(self):
+                self.old, store._quiet = store._quiet, True
+
+            def __exit__(self, *_exc):
+                store._quiet = self.old
+        return _Quiet()
 
     def _queue(self, facts, stamp) -> None:
         """Queue facts inside the caller's open transaction. Over the cap the newest facts are dropped and counted; a fact that
@@ -560,3 +580,66 @@ class MarketStore:
             n = self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
             self.db.execute("DELETE FROM outbox")
             return n
+
+    # ad-hoc symbols (one-time lookups, lookup.py) ------------------------------------------------------------
+    def adhoc_get(self, symbol: str) -> dict | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM adhoc_symbols WHERE symbol=?", (symbol,)).fetchone()
+        return dict(row) if row else None
+
+    def adhoc_list(self) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self.db.execute("SELECT * FROM adhoc_symbols ORDER BY symbol").fetchall()]
+
+    def adhoc_record(self, symbol: str, provider: str, *, owns_bars: bool, requests: int) -> dict:
+        """Count one lookup of `symbol`: first/last lookup time, lookups, requests used; `owns_bars` is sticky (once the lookup
+        created the bars it keeps them); bars_first/last come from the stored bars when owned, else NULL. Returns the row."""
+        stamp = fmt_time(self.clock.now())
+        with self._lock, self.db:
+            old = self.db.execute("SELECT * FROM adhoc_symbols WHERE symbol=?", (symbol,)).fetchone()
+            owns = bool(owns_bars or (old and old["owns_bars"]))
+            rng = self.db.execute("SELECT MIN(ts) AS a, MAX(ts) AS b FROM bars WHERE symbol=? AND timeframe='1d'", (symbol,)).fetchone()
+            first, last = (rng["a"], rng["b"]) if owns else (None, None)
+            if old is None:
+                self.db.execute("INSERT INTO adhoc_symbols (symbol, provider, first_lookup_at, last_lookup_at, lookups, bars_first,"
+                                " bars_last, requests, owns_bars) VALUES (?,?,?,?,?,?,?,?,?)",
+                                (symbol, provider, stamp, stamp, 1, first, last, int(requests), int(owns)))
+            else:
+                self.db.execute("UPDATE adhoc_symbols SET provider=?, last_lookup_at=?, lookups=lookups+1, bars_first=?, bars_last=?,"
+                                " requests=requests+?, owns_bars=? WHERE symbol=?",
+                                (provider, stamp, first, last, int(requests), int(owns), symbol))
+        return self.adhoc_get(symbol)
+
+    def adhoc_purge_counts(self, symbol: str, row: dict) -> dict:
+        """What `adhoc_purge` would delete for this ad-hoc row (bars and their log and adjustments only when the lookup owns them;
+        quotes only of the lookup's provider)."""
+        own = bool(row["owns_bars"])
+        one = lambda sql, *a: self.db.execute(sql, a).fetchone()[0]      # noqa: E731
+        with self._lock:
+            return {"bars": one("SELECT COUNT(*) FROM bars WHERE symbol=?", symbol) if own else 0,
+                    "bars_log": one("SELECT COUNT(*) FROM bars_log WHERE symbol=?", symbol) if own else 0,
+                    "adjustment_events": one("SELECT COUNT(*) FROM adjustment_events WHERE symbol=?", symbol) if own else 0,
+                    "quotes": one("SELECT COUNT(*) FROM quotes WHERE symbol=? AND source=?", symbol, row["provider"]),
+                    "latest_quote": one("SELECT COUNT(*) FROM latest_quote WHERE symbol=? AND source=?", symbol, row["provider"]),
+                    "adhoc_symbols": 1}
+
+    def adhoc_purge(self, symbol: str, row: dict, audit: tuple | None = None) -> dict:
+        """Delete the data of ONE ad-hoc symbol in one transaction (see `adhoc_purge_counts`); the caller has checked that nothing
+        maintains it. `latest_quote` is rebuilt from the quotes that remain. `audit` = (actor, reason): a `lists_history` row (subject
+        `lookup:SYMBOL`, old_value = the counts as JSON) is written in the same transaction. Returns the deleted counts."""
+        counts = self.adhoc_purge_counts(symbol, row)
+        with self._lock, self.db:
+            if row["owns_bars"]:
+                for table in ("bars", "bars_log", "adjustment_events"):
+                    self.db.execute(f"DELETE FROM {table} WHERE symbol=?", (symbol,))
+            self.db.execute("DELETE FROM quotes WHERE symbol=? AND source=?", (symbol, row["provider"]))
+            self.db.execute("DELETE FROM latest_quote WHERE symbol=?", (symbol,))
+            self.db.execute(
+                "INSERT INTO latest_quote (symbol, ts, source, price, bid, ask, volume, prev_close)"
+                " SELECT symbol, ts, source, price, bid, ask, volume, prev_close FROM quotes WHERE symbol=?"
+                " ORDER BY ts DESC, source LIMIT 1", (symbol,))
+            self.db.execute("DELETE FROM adhoc_symbols WHERE symbol=?", (symbol,))
+            if audit:
+                self.db.execute("INSERT INTO lists_history (at, actor, reason, subject, old_value, new_value) VALUES (?,?,?,?,?,?)",
+                                (fmt_time(self.clock.now()), audit[0], audit[1], f"lookup:{symbol}", json.dumps(counts, sort_keys=True), None))
+        return counts

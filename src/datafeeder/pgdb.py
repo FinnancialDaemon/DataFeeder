@@ -97,6 +97,10 @@ CREATE TABLE IF NOT EXISTS outbox (
     event_time {C} NOT NULL, payload {C} NOT NULL, created_at {C} NOT NULL, UNIQUE (kind, subject, ref)
 );
 CREATE TABLE IF NOT EXISTS sink_state (key {C} PRIMARY KEY, value {C} NOT NULL);
+CREATE TABLE IF NOT EXISTS adhoc_symbols (
+    symbol {C} PRIMARY KEY, provider {C} NOT NULL, first_lookup_at {C} NOT NULL, last_lookup_at {C} NOT NULL,
+    lookups INTEGER NOT NULL, bars_first {C}, bars_last {C}, requests INTEGER NOT NULL, owns_bars INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS tokens (
     id {C} PRIMARY KEY, name {C} NOT NULL, scopes {C} NOT NULL,
     secret_hash {C} NOT NULL, prev_hash {C}, prev_valid_until {C},

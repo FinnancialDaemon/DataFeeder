@@ -21,6 +21,8 @@
     contact show|set EMAIL                           (sent in the User-Agent)
     collect once [SYMBOL...] [--level NAME]          (every enabled provider and level now; the daemon does this on a schedule)
     collect backfill [--days N] [--provider NAME] SYMBOL...   (add OLDER bars to symbols already stored; refuses a re-adjusted history)
+    lookup SYMBOL [--days N] [--provider NAME]       ONE retrieval of the quote (delayed) and the history; no subscription, never scheduled
+    lookup list | lookup purge SYMBOL... [--dry-run|--yes]   (the ad-hoc symbols; purge deletes only what a lookup wrote, needs --yes)
     bars SYMBOL [--start D] [--end D] [--limit N]    stored daily bars
     symbols                                          what is stored, per symbol
     quote SYMBOL                                     the last stored quote
@@ -46,7 +48,7 @@ import urllib.request
 from datetime import timedelta
 from pathlib import Path
 
-from datafeeder import config, daemon, dbcmd, dbconfig, futures, lists, market, settings, sink
+from datafeeder import config, daemon, dbcmd, dbconfig, futures, lists, lookup, market, settings, sink
 from datafeeder import providers as providers_mod
 from datafeeder.auth import AuthStore, parse_ttl
 from datafeeder.clock import SystemClock
@@ -73,7 +75,7 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
         if cmd == "db":
             return dbcmd.run(args, instance, clock, out)
         seeding = cmd == "lists" and getattr(args, "lists_cmd", None) == "seed" and not args.no_backfill      # seed fetches and writes bars
-        store = dbconfig.open_store(instance, clock, writer=cmd == "collect" or seeding)
+        store = dbconfig.open_store(instance, clock, writer=cmd == "collect" or seeding or (cmd == "lookup" and _lookup_writes(args)))
         try:
             if cmd == "providers":
                 return _providers(args, store, out)
@@ -101,6 +103,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _sink(args, store, clock, out)
             if cmd == "collect":
                 return _collect(args, store, clock, fetcher, out)
+            if cmd == "lookup":
+                return _lookup(args, store, clock, fetcher, out)
             if cmd == "bars":
                 return _bars(args, store, clock, out)
             if cmd == "symbols":
@@ -806,6 +810,88 @@ def _collect(args, store, clock, fetcher, out):
     return 1 if failed == len(reports) else 0         # one failing provider never fails the run; all failing does
 
 
+def _lookup_verb(args):
+    """`lookup list` and `lookup purge SYMBOL...` are verbs only in lowercase as the first word (a ticker is typed in capitals)."""
+    return args.words[0] if args.words[0] in ("list", "purge") else None
+
+
+def _lookup_writes(args) -> bool:
+    verb = _lookup_verb(args)
+    return verb is None or (verb == "purge" and args.yes and not args.dry_run)
+
+
+def _lookup(args, store, clock, fetcher, out):
+    """`lookup SYMBOL [--days N] [--provider NAME]`: ONE retrieval (lookup.py). No list, level, watchlist or schedule is touched."""
+    verb = _lookup_verb(args)
+    if verb == "list":
+        rows = lookup.list_adhoc(store)
+        for r in rows:
+            out(f"{r['symbol']:10} {r['provider']:8} looked up {r['last_lookup_at']} ({r['lookups']}x, {r['requests']} requests)  "
+                f"bars {r['bars_first'] or '-'}..{r['bars_last'] or '-'}  last bar {r['last_bar'] or '-'}  not maintained; quote delayed")
+        if not rows:
+            out("no ad-hoc symbols (fetch one with: datafeeder lookup SYMBOL)")
+        return 0
+    if verb == "purge":
+        return _lookup_purge(args, store, out)
+    if len(args.words) != 1:
+        out("error: lookup takes ONE symbol (or: lookup list, lookup purge SYMBOL...)")
+        return 2
+    if args.days is not None and args.days <= 0:
+        out("error: --days must be a positive number of days")
+        return 2
+    name = args.provider or "eodhd"
+    adapter = next((p["adapter"] for p in settings.stored_providers(store) if p["name"] == name),
+                   name if name in providers_mod.ADAPTERS else None)
+    if adapter is None:
+        out(f"error: unknown provider {name!r}; known adapters: {', '.join(sorted(providers_mod.ADAPTERS))}")
+        return 2
+    provider = providers_mod.make_provider(adapter)
+    provider.name = name
+    own = fetcher is None
+    if own:
+        fetcher = HttpFetcher(settings.stored_domains(store), contact=resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0],
+                              min_interval=settings.min_interval(store))
+    try:
+        r = lookup.lookup(args.words[0], store, provider, fetcher, clock, days=args.days)
+    finally:
+        if own:
+            fetcher.close()
+    out(f"{r['symbol']} via {r['provider']}: one-time lookup (not subscribed, not collected on a schedule, not maintained)")
+    if r["quote"]:
+        q = r["quote"]
+        out(f"  quote: {q['price']:g} at {q['ts']}  DELAYED ({lookup.DELAYED_NOTE})")
+    if r["bars_count"]:
+        out(f"  bars: {r['bars_count']} stored ({r['bars_new']} new), {r['first_bar']} .. {r['last_bar']}")
+    for a in r["adjustments"]:
+        out(f"  history re-adjusted: {a}")
+    out(f"  requests used: {r['requests']}")
+    for text in r["refusals"]:
+        out(f"  refused: {text}")
+    for text in r["errors"]:
+        out(f"  error: {text[:400]}")
+    return 1 if r["errors"] or not (r["quote"] or r["bars_count"]) else 0
+
+
+def _lookup_purge(args, store, out):
+    syms = _symbols_arg(args.words[1:], out)
+    if not syms:
+        if syms is not None:
+            out("error: lookup purge needs at least one SYMBOL")
+        return 2
+    if args.yes and args.dry_run:
+        out("error: choose --dry-run or --yes, not both")
+        return 2
+    res = lookup.purge(store, syms, yes=args.yes, actor=ACTOR, reason=f"lookup purge {' '.join(syms)}")
+    for sym, c in res["symbols"].items():
+        what = ", ".join(f"{k} {v}" for k, v in c.items())
+        out(f"{sym}: {'deleted' if args.yes else 'would delete'} {what}")
+    for sym, why in res["refused"].items():
+        out(f"{sym}: refused: {why}")
+    if res["dry_run"] and res["symbols"]:
+        out("dry run: nothing was deleted; add --yes to delete")
+    return 1 if res["refused"] else 0
+
+
 def _read_symbol(raw, store, clock, out):
     """The stored symbol to read (a futures alias is resolved now and shown), or None after printing the error."""
     sym = _symbols_arg([raw], out, "read")
@@ -1054,6 +1140,13 @@ def build_parser():
     bf.add_argument("symbols", nargs="+", metavar="SYMBOL", help="symbols that already have stored bars")
     bf.add_argument("--days", type=int, help="go back at most this many days from today (default: everything the provider returns)")
     bf.add_argument("--provider", help="the enabled provider to fetch from (needed when several are enabled)")
+    lk = fs.add_parser("lookup", help="ONE retrieval of a symbol's quote (delayed) and history into the database; no subscription, never "
+                                      "scheduled. Also: `lookup list`, `lookup purge SYMBOL... [--yes]`")
+    lk.add_argument("words", nargs="+", metavar="SYMBOL", help="the symbol; or `list`; or `purge SYMBOL...` (lowercase verbs)")
+    lk.add_argument("--days", type=int, help="history back this many days from today (default: everything the provider returns)")
+    lk.add_argument("--provider", help="adapter to use (default: eodhd)")
+    lk.add_argument("--yes", action="store_true", help="purge: really delete (without it purge only shows the counts)")
+    lk.add_argument("--dry-run", action="store_true", help="purge: show the counts, delete nothing (the default)")
     b = fs.add_parser("bars", help="stored daily bars, oldest first")
     b.add_argument("symbol")
     b.add_argument("--start", help="YYYY-MM-DD")

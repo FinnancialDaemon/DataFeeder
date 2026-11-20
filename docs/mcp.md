@@ -41,6 +41,7 @@ agent learns how to read the results.
 | `get_list` | `GET /v1/lists/{name}` | `name`, `history` (bool: also removed members) |
 | `list_levels` | `GET /v1/levels` | none |
 | `list_futures` | `GET /v1/futures` | none (instruments, collected contracts, today's front, roll days, schedule) |
+| `list_lookups` | `GET /v1/lookup` | none (symbols fetched once with `datafeeder lookup`: `last_bar`, `looked_up_at`, live `maintained`) |
 | `get_datafeeder_health` | `GET /v1/health` | none |
 
 Symbols accept stock tickers and futures: `ES:FUT:2026-12` (a stored raw contract) and `ES:FUT:front` (resolved on read to the current front

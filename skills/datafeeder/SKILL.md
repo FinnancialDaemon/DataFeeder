@@ -20,6 +20,7 @@ your own conclusions as yours.
 | What the user collects: named ticker lists | `list_lists`, `get_list` (`name`, optional `history` for removed members) |
 | Collection levels and the symbols each collects | `list_levels` |
 | Futures set-up: instruments, collected contracts, today's front, roll days, schedule | `list_futures` |
+| Symbols the person fetched ONCE (`datafeeder lookup`): not in any list, not refreshed | `list_lookups` |
 | Is the feeder up | `get_datafeeder_health` |
 
 ## Rules for reading prices (the important part)
@@ -75,3 +76,6 @@ report them, do not infer a recommendation from them. You cannot change them; th
 - "unreachable": the daemon is down (`datafeeder start`).
 - Symbol missing from `list_symbols`: the user chooses what is collected (`datafeeder watch add SYMBOL`). Report the gap;
   do not fill it from memory.
+- Ad-hoc lookups: a symbol from `list_lookups` was fetched once by the person (`datafeeder lookup SYMBOL`); `maintained` is false while nothing collects it, so check
+  `last_bar` and `looked_up_at` against today before using it, and its quote is delayed (about 15 minutes), never real time. You cannot start a
+  lookup (CLI only); ask the person to run it.
