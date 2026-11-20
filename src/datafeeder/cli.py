@@ -7,7 +7,8 @@
     domains list|allow HOST|deny HOST                (the fetcher's domain allow-list)
     watch list|add SYMBOL...|rm SYMBOL...            (the symbols to collect)
     lists list|show NAME|create NAME [--level L] [--description T]|rm NAME|rename OLD NEW|add NAME SYMBOL...|
-          remove NAME SYMBOL...|set-level NAME LEVEL|none|adopt-watch NAME     (named ticker lists)
+          remove NAME SYMBOL...|set-level NAME LEVEL|none|adopt-watch NAME|
+          seed NAME [--provider P] [--days N] [--no-backfill]     (named ticker lists; seed = shipped example list, then bars)
     futures list|examples|adopt ROOT|add ROOT --months M,.. --multiplier X --expiry-rule R --contracts N --tz TZ [--session T]|
             set ROOT [...]|rm ROOT|roll-days show|set N|schedule show|set ...|clear|resolve SYMBOL    (equity-index futures)
     levels list|examples|adopt NAME|add NAME --provider P --kind bars|quotes [--interval S] [--max-symbols N]|
@@ -80,7 +81,7 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
             if cmd == "watch":
                 return _watch(args, store, out)
             if cmd == "lists":
-                return _lists(args, store, out)
+                return _lists(args, store, out, clock, fetcher)
             if cmd == "levels":
                 return _levels(args, store, out)
             if cmd == "futures":
@@ -313,7 +314,7 @@ def _contact(args, store, out):
 
 
 # ---- lists and levels (user politics, stored in market.db) -------------------------------------------------------
-def _lists(args, store, out):
+def _lists(args, store, out, clock=None, fetcher=None):
     """Named ticker lists. A symbol may be in many lists; per level the union of its lists is collected once."""
     cmd = args.lists_cmd
     kw = {"actor": ACTOR}
@@ -362,6 +363,8 @@ def _lists(args, store, out):
             level = None if args.level.lower() == "none" else args.level.strip().lower()
             lists.set_list_level(store, name, level, reason=f"lists set-level {name} {level}", **kw)
             out(f"list {name}: level {level or 'none (not collected)'}")
+        elif cmd == "seed":
+            return _seed(args, store, clock, fetcher, out)
         else:  # adopt-watch
             moved = lists.adopt_watch(store, name, reason=f"lists adopt-watch {name}", **kw)
             out(f"moved {len(moved)} symbols from the legacy watchlist into list {name}; assign a level: lists set-level {name} LEVEL")
@@ -659,25 +662,81 @@ def _show_schedule(s, out):
 
 
 # ---- collect, read, status ---------------------------------------------------------------------------------------
+def _choose_provider(store, name, out):
+    """The one enabled provider to use (stored entry as a one-item list), or None after printing why not."""
+    enabled = [p for p in settings.stored_providers(store) if p.get("enabled")]
+    if name:
+        chosen = [p for p in enabled if p["name"] == name]
+        if not chosen:
+            out(f"error: provider {name!r} is not enabled; enable it first (providers enable {name})")
+            return None
+        return chosen
+    if len(enabled) == 1:
+        return enabled
+    if not enabled:
+        out("no provider is enabled; see: datafeeder providers list")
+    else:
+        out("several providers are enabled; choose one with --provider NAME (" + ", ".join(p["name"] for p in enabled) + ")")
+    return None
+
+
+def _seed(args, store, clock, fetcher, out):
+    """`lists seed NAME [--provider P] [--days N] [--no-backfill]`: install a shipped example list, then fetch daily bars for
+    each active member (new symbol: collect bars; already stored: extend backwards) and report every symbol with no bars."""
+    from datafeeder.collector import backfill, collect
+    name = args.name.strip().lower()
+    if name not in lists.EXAMPLE_LISTS:
+        out(f"error: no example list {name!r}; examples: {', '.join(lists.EXAMPLE_LISTS)}")
+        return 2
+    if args.days is not None and args.days <= 0:
+        out("error: --days must be a positive number of days")
+        return 2
+    chosen = None
+    if not args.no_backfill:
+        chosen = _choose_provider(store, args.provider, out)
+        if chosen is None:
+            return 2
+    created, added = lists.seed_list(store, name, actor=ACTOR, reason=f"lists seed {name}")
+    out(f"list {name}: " + (f"created with {len(added)} symbols ({lists.EXAMPLE_LABEL}; no level, so not collected on a schedule)"
+                            if created else "already exists, left as it is (your edits stay)"))
+    if args.no_backfill:
+        return 0
+    symbols = [m["symbol"] for m in lists.members(store, name)]
+    provider = providers_mod.make_provider(chosen[0]["adapter"])
+    provider.name = chosen[0]["name"]
+    own = fetcher is None
+    if own:
+        fetcher = HttpFetcher(settings.stored_domains(store), contact=resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0],
+                              min_interval=settings.min_interval(store))
+    errors = []
+    try:
+        new = [s for s in symbols if store.first_bar_ts(s) is None]
+        old = [s for s in symbols if s not in new]
+        rep = collect(new, store, provider, fetcher, clock, backfill_days=args.days, kinds=("bars",))
+        errors += rep.errors
+        brep = backfill(old, store, provider, fetcher, clock, days=args.days)
+        errors += brep.errors
+        bars = rep.new_bars + brep.new_bars
+    finally:
+        if own:
+            fetcher.close()
+    missing = [s for s in symbols if store.first_bar_ts(s) is None]
+    out(f"{provider.name:12} {len(symbols) - len(missing)} of {len(symbols)} symbols have bars; {bars} new bars")
+    if missing:
+        out(f"no bars for {len(missing)}: {', '.join(missing)}")
+    for err in errors[:30]:
+        out(f"{'':12}   {err[:300]}")
+    return 1 if (missing or errors) else 0
+
+
 def _backfill(args, store, clock, fetcher, out):
     """`collect backfill [--days N] [--provider NAME] SYMBOL...`: extend stored history backwards (collector.backfill)."""
     from datafeeder.collector import backfill
     if args.days is not None and args.days <= 0:
         out("error: --days must be a positive number of days")
         return 2
-    enabled = [p for p in settings.stored_providers(store) if p.get("enabled")]
-    if args.provider:
-        chosen = [p for p in enabled if p["name"] == args.provider]
-        if not chosen:
-            out(f"error: provider {args.provider!r} is not enabled; enable it first (providers enable {args.provider})")
-            return 2
-    elif len(enabled) == 1:
-        chosen = enabled
-    elif not enabled:
-        out("no provider is enabled; see: datafeeder providers list")
-        return 2
-    else:
-        out("several providers are enabled; choose one with --provider NAME (" + ", ".join(p["name"] for p in enabled) + ")")
+    chosen = _choose_provider(store, args.provider, out)
+    if chosen is None:
         return 2
     symbols = _symbols_arg(args.symbols, out, "contract")
     if symbols is None:
@@ -1018,6 +1077,11 @@ def build_parser():
     sl = ls.add_parser("set-level", help="assign a list to a level, or 'none'")
     sl.add_argument("name")
     sl.add_argument("level")
+    sd = ls.add_parser("seed", help=f"install a shipped example list ({EXAMPLE_LABEL}: etfs_reference), then backfill its bars and report symbols with none")
+    sd.add_argument("name")
+    sd.add_argument("--provider", help="the enabled provider to fetch from (needed when several are enabled)")
+    sd.add_argument("--days", type=int, help="how far back to fetch (default: all the provider returns)")
+    sd.add_argument("--no-backfill", action="store_true", help="only install the list; fetch nothing")
     ls.add_parser("adopt-watch", help="move the legacy flat watchlist into a list").add_argument("name")
     lv = fs.add_parser("levels", help="data granularities: provider, kind, refresh interval, symbol cap").add_subparsers(dest="levels_cmd", required=True)
     lv.add_parser("list")

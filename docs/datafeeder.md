@@ -181,6 +181,12 @@ URL but never the query string. The symbol check (`^[A-Z][A-Z0-9.-]{0,9}$`) runs
   and kind would fetch the same data twice; avoid that by putting the symbol on one of them.
 - **Cap:** `max_symbols` of a level is checked on `lists add`, `lists set-level` and `levels set --max-symbols`, counting the
   union (a symbol shared by two lists counts once). A refused change applies nothing.
+- **Seed lists (2026-11-20):** `lists seed NAME [--provider P] [--days N] [--no-backfill]` installs a shipped example list
+  (`lists.EXAMPLE_LISTS`; today `etfs_reference`: 33 reference ETFs, labelled "example, not a recommendation", no level, so nothing
+  is collected on a schedule). It is idempotent: an existing list is left as the user has it. Then, unless `--no-backfill`, it
+  fetches daily bars for each active member (no stored bars: `collect` bars only, no quotes; stored: backward `backfill`) and
+  prints `no bars for N: SYM ...` for every symbol the provider returned nothing for; exit 1 if any, or any error. Fetching
+  needs one enabled provider (`--provider` if several). Source of the set: trading's `design_docs/screener_explorer.md` 7.
 - **Removal keeps history:** `lists remove` sets `removed_at` (row kept); `lists rm` soft-removes all members and drops the list;
   `lists rename` moves the history with the list. Stored bars and quotes are never deleted by any of these.
 - **Scheduling:** each level runs on its own `interval_s` (jitter and backoff as for providers), with its provider's adapter

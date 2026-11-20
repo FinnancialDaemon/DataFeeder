@@ -45,6 +45,15 @@ EXAMPLE_LEVELS = (
     {"name": "hot", "provider": "cboe", "kind": "quotes", "timeframe": None, "max_symbols": 100,
      "description": "up to about 100 symbols, the fastest refresh the source allows (a later provider may be TWS/IBKR)"},
 )
+# Shipped example lists (example, not a recommendation): installed only by `lists seed NAME`, stored like any list (editable),
+# with no level, so nothing is collected on a schedule until the user assigns one.
+EXAMPLE_LISTS = {
+    "etfs_reference": {
+        "description": f"{EXAMPLE_LABEL}: reference ETFs (sectors, broad, industry, rates, commodities, international)",
+        "symbols": tuple(("XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY SPY QQQ IWM DIA RSP SOXX SMH XSD XOP XBI XRT KRE XHB XME "
+                          "TLT IEF HYG LQD GLD USO DBC EFA EEM").split()),
+    },
+}
 
 
 class ListsError(DataFeederError):
@@ -288,6 +297,18 @@ def _check_cap(store, level, extra):
     if len(union) > cap:
         raise ListsError(f"level {level!r} allows {int(cap)} symbols; this would make {len(union)} "
                          "(symbols already in another list of that level count once). Nothing was changed")
+
+
+def seed_list(store, name, *, actor, reason) -> tuple[bool, list[str]]:
+    """Install a shipped example list. Idempotent: if the list exists it is left exactly as the user has it (members
+    removed or added by the user stay). Returns (created, symbols added)."""
+    example = EXAMPLE_LISTS.get(name)
+    if example is None:
+        raise ListsError(f"no example list {name!r}; examples: {', '.join(EXAMPLE_LISTS)}")
+    if get_list(store, name):
+        return False, []
+    create_list(store, name, None, example["description"], actor=actor, reason=reason)
+    return True, add_members(store, name, example["symbols"], actor=actor, reason=reason)
 
 
 def add_members(store, name, symbols, *, actor, reason) -> list[str]:
