@@ -7,6 +7,8 @@ Status (2026-11-16): PostgreSQL is now the default backend (SQLite opt-in); mark
 datafeeder **only gets market prices**: it fetches daily bars and quote snapshots from the providers the user enables,
 stores them and serves them over a read-only REST API. That is all. Out of scope, by decision: news, headlines and
 filings (NewsFeeder), indicators, scores, charts, any analysis, and anything that decides or places an order.
+Extension 2026-11-21: the **earnings calendar** (report dates, timing, estimate/actual as the provider states them; no
+analysis), collected only on the person's explicit command; see "Earnings calendar" below.
 
 ```
   news sources --> NewsFeeder (news.db, REST :8701) ------\
@@ -185,6 +187,35 @@ narrows it; default provider `eodhd` (any adapter name; the provider need not be
   when `owns_bars`; quotes only of the lookup's provider; one `lists_history` row per symbol (subject `lookup:SYMBOL`). `lookup list`
   shows the ad-hoc symbols. `list` and `purge` are verbs only in lowercase as the first word.
 - 401/402/403 give the existing "plan or key refused" text plus a hint that the subscription may have lapsed; the token is never in output.
+
+## Earnings calendar (2026-11-21; `earnings.py`, `datafeeder earnings`)
+Next and past earnings report dates per stock, so a reader can tell whether a swing trade's holding window crosses a report (gap risk).
+Mechanism only: the person chooses the symbols and the window every time; there is **no default window and no schedule** (the daemon
+never collects earnings).
+- **CLI:** `datafeeder earnings collect (SYMBOL... | --list NAME) (--from D --to D | --days-back M --days-ahead N) [--provider NAME]`
+  (exactly one complete pair; `--days-*` count from today in the market clock's time zone; takes the writer lock like `collect`) and
+  `datafeeder earnings show SYMBOL [--from D] [--to D]` (stored rows plus the next report date; read-only). `--list` uses the list's
+  active members. Default provider `eodhd`, the only adapter with `supports_earnings`; it need not be enabled, but its token file
+  (`<home>/secrets/eodhd.token`), the domain allow-list (`eodhd.com`) and `min-interval` apply as for bars. Exit 1 when any symbol or
+  batch failed (the others are still stored), 2 for a usage error.
+- **Provider:** `EodhdProvider.earnings_request` = `GET https://eodhd.com/api/calendar/earnings?api_token=…&fmt=json&symbols=A.US,B.US&from=&to=`
+  (token in `secret_params`, never logged; 429 not retried), up to `earnings.BATCH` (50) symbols per request. Symbols map like bars
+  (`BRK.B` and `BRK-B` -> `BRK-B.US`, both get the rows); an index (`_VIX`) or a futures symbol is refused per symbol.
+  **UNVERIFIED:** the answer shape below is EODHD's documented one; this repo never called the real endpoint. The parser is tolerant:
+  `{"type": "Earnings", ..., "earnings": [{code, report_date, date (fiscal period end), before_after_market, currency, actual,
+  estimate, difference, percent}]}` or a bare list; an entry with no valid `report_date`, a code not asked for or not an object is
+  skipped (counted); an odd `date`, number or currency becomes null; timing `AfterMarket`/`BeforeMarket` (also `amc`/`bmo`, spaces
+  and case ignored) maps to `after_market`/`before_market`, anything else to `unknown`. A non-JSON answer or one without a list is
+  refused (nothing stored). Check against the real account: run `earnings collect AAPL --days-back 120 --days-ahead 120` and compare
+  `earnings show AAPL` with EODHD's site.
+- **Tables (both backends, in `db migrate`):** `earnings` (current view, key `symbol, report_date`: period_end, timing, currency,
+  estimate, actual, provider, fetched_at) and the append-only `earnings_log` (same columns plus `event`), following the
+  bars/bars_log pattern: a re-fetch updates the row (estimates and actuals are revised) and logs a version only when a value changed
+  (`new`, `revised`); an unchanged re-fetch only refreshes `fetched_at`. A stored row with the same `period_end` but another
+  `report_date` (the company moved the date) is removed from `earnings` and logged as `moved`, unless that row already has an
+  `actual` (that report happened; a second report of the same period is never dropped). Rows the provider returns outside
+  `from..to` are not stored (counted as skipped; EODHD documents that `symbols` filters the date window, unverified here).
+- **Read:** `GET /v1/earnings?symbol=&from=&to=` (read scope; see `docs/datafeeder_api.md`) and the MCP tool `get_earnings`.
 
 ## Fetching (`fetch.py`)
 `HttpFetcher`: GET only, **domain allow-list** (exact host match, case-insensitive, nothing allowed by default; refused before

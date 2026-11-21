@@ -238,6 +238,10 @@ def _fill(inst):
     lists.create_list(s, "mine", "scan", **A)
     lists.add_members(s, "mine", ["AAA", "BBB"], **A)
     lists.remove_members(s, "mine", ["BBB"], **A)
+    er = {"symbol": "AAA", "report_date": "2026-01-29", "period_end": "2025-12-31", "timing": "after_market",
+          "currency": "USD", "estimate": 2.35, "actual": None}
+    s.earnings_write([er], "eodhd")
+    s.earnings_write([dict(er, report_date="2026-02-03")], "eodhd")             # moved: earnings_log has new, new, moved
     auth = AuthStore(inst.auth_db, clock)
     _, token = auth.create("reader")
     auth.verify(token, "read")
@@ -279,6 +283,10 @@ def test_migrate_sqlite_to_postgres_and_back_is_exact_and_leaves_the_source_alon
     # identity counters continue after the copied ids
     px.set_setting("x", 1, actor="t", reason="t")
     assert px.db.execute("SELECT MAX(id) FROM settings_history").fetchone()[0] == len(before["settings_history"]) + 1
+    assert [r[-1] for r in before["earnings_log"]] == ["new", "new", "moved"] and len(before["earnings"]) == 1
+    px.earnings_write([{"symbol": "AAA", "report_date": "2026-04-30", "period_end": "2026-03-31", "timing": "unknown",
+                        "currency": None, "estimate": None, "actual": None}], "eodhd")
+    assert px.db.execute("SELECT MAX(id) FROM earnings_log").fetchone()[0] == len(before["earnings_log"]) + 1
     sq.close()
     px.close()
     # a non-empty target is refused, with nothing changed

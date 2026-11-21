@@ -32,6 +32,8 @@ Or by hand with the CLI (`.venv/bin/datafeeder`):
     datafeeder watch add _VIX                          # Cboe index: leading underscore + 1-6 letters (delayed; volume 0)
     datafeeder collect once                            # fetch now and print the report
     datafeeder lookup AAPL [--days N]                  # ONE retrieval of the delayed quote + history (default eodhd); no subscription, never scheduled
+    datafeeder earnings collect AAPL --from 2026-01-01 --to 2026-06-30   # earnings report dates (eodhd; window required, never scheduled)
+    datafeeder earnings show AAPL                      # stored report dates and the next one
     datafeeder lookup list                             # the ad-hoc symbols; `lookup purge AAPL --yes` deletes what a lookup wrote
     datafeeder collect backfill --days 3650 NVDA       # add OLDER bars to a symbol already stored (revises nothing; refuses a split re-adjustment)
     datafeeder bars NVDA --limit 5 ; datafeeder symbols ; datafeeder quote NVDA

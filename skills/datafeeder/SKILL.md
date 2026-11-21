@@ -21,6 +21,7 @@ your own conclusions as yours.
 | Collection levels and the symbols each collects | `list_levels` |
 | Futures set-up: instruments, collected contracts, today's front, roll days, schedule | `list_futures` |
 | Symbols the person fetched ONCE (`datafeeder lookup`): not in any list, not refreshed | `list_lookups` |
+| Does a holding window cross an earnings report (gap risk)? Next/past report dates of one stock | `get_earnings` |
 | Is the feeder up | `get_datafeeder_health` |
 
 ## Rules for reading prices (the important part)
@@ -79,3 +80,6 @@ report them, do not infer a recommendation from them. You cannot change them; th
 - Ad-hoc lookups: a symbol from `list_lookups` was fetched once by the person (`datafeeder lookup SYMBOL`); `maintained` is false while nothing collects it, so check
   `last_bar` and `looked_up_at` against today before using it, and its quote is delayed (about 15 minutes), never real time. You cannot start a
   lookup (CLI only); ask the person to run it.
+- Earnings: `get_earnings(symbol, from_date, to_date?)` returns only what the person collected (`datafeeder earnings collect`); a
+  not-found error or an empty window does not mean there is no report. Check `fetched_at`; report dates can move. `timing` says
+  before or after the session (`unknown` when the provider did not say). You cannot fetch earnings; ask the person.

@@ -23,6 +23,8 @@
     collect backfill [--days N] [--provider NAME] SYMBOL...   (add OLDER bars to symbols already stored; refuses a re-adjusted history)
     lookup SYMBOL [--days N] [--provider NAME]       ONE retrieval of the quote (delayed) and the history; no subscription, never scheduled
     lookup list | lookup purge SYMBOL... [--dry-run|--yes]   (the ad-hoc symbols; purge deletes only what a lookup wrote, needs --yes)
+    earnings collect (SYMBOL...|--list NAME) (--from D --to D | --days-back M --days-ahead N) [--provider NAME]
+    earnings show SYMBOL [--from D] [--to D]         (earnings calendar: report dates; no default window, never scheduled)
     bars SYMBOL [--start D] [--end D] [--limit N]    stored daily bars
     symbols                                          what is stored, per symbol
     quote SYMBOL                                     the last stored quote
@@ -48,7 +50,7 @@ import urllib.request
 from datetime import timedelta
 from pathlib import Path
 
-from datafeeder import config, daemon, dbcmd, dbconfig, futures, lists, lookup, market, settings, sink
+from datafeeder import config, daemon, dbcmd, dbconfig, earnings, futures, lists, lookup, market, settings, sink
 from datafeeder import providers as providers_mod
 from datafeeder.auth import AuthStore, parse_ttl
 from datafeeder.clock import SystemClock
@@ -75,7 +77,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
         if cmd == "db":
             return dbcmd.run(args, instance, clock, out)
         seeding = cmd == "lists" and getattr(args, "lists_cmd", None) == "seed" and not args.no_backfill      # seed fetches and writes bars
-        store = dbconfig.open_store(instance, clock, writer=cmd == "collect" or seeding or (cmd == "lookup" and _lookup_writes(args)))
+        writes = cmd == "collect" or seeding or (cmd == "lookup" and _lookup_writes(args)) or (cmd == "earnings" and args.earnings_cmd == "collect")
+        store = dbconfig.open_store(instance, clock, writer=writes)
         try:
             if cmd == "providers":
                 return _providers(args, store, out)
@@ -105,6 +108,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _collect(args, store, clock, fetcher, out)
             if cmd == "lookup":
                 return _lookup(args, store, clock, fetcher, out)
+            if cmd == "earnings":
+                return _earnings(args, store, clock, fetcher, out)
             if cmd == "bars":
                 return _bars(args, store, clock, out)
             if cmd == "symbols":
@@ -892,6 +897,99 @@ def _lookup_purge(args, store, out):
     return 1 if res["refused"] else 0
 
 
+def _earnings_window(args, store, clock):
+    """(from, to) of `earnings collect`: --from and --to, or --days-back and --days-ahead (from the market's today); exactly one
+    complete pair, no default. ValueError says what is missing."""
+    dates = (args.start, args.end)
+    days = (args.days_back, args.days_ahead)
+    if any(v is not None for v in dates) and any(v is not None for v in days):
+        raise ValueError("give --from/--to or --days-back/--days-ahead, not both")
+    if all(v is not None for v in dates):
+        start, end = earnings.check_day(args.start, "--from"), earnings.check_day(args.end, "--to")
+    elif all(v is not None for v in days):
+        if min(days) < 0:
+            raise ValueError("--days-back and --days-ahead must be 0 or more")
+        today = earnings.market_today(store, clock)
+        try:
+            start, end = (today - timedelta(days=args.days_back)).isoformat(), (today + timedelta(days=args.days_ahead)).isoformat()
+        except OverflowError:
+            raise ValueError("--days-back/--days-ahead reach past the calendar's range") from None
+    else:
+        raise ValueError("the window is required (no default): --from D --to D, or --days-back M --days-ahead N")
+    if start > end:
+        raise ValueError("--from is after --to")
+    return start, end
+
+
+def _earnings(args, store, clock, fetcher, out):
+    """`earnings collect|show`: the earnings calendar (earnings.py). Collect fetches only the window the person gives."""
+    if args.earnings_cmd == "show":
+        sym = _symbols_arg([args.symbol], out)
+        if sym is None:
+            return 2
+        try:
+            start = earnings.check_day(args.start, "--from") if args.start else None
+            end = earnings.check_day(args.end, "--to") if args.end else None
+            if start and end and start > end:
+                raise ValueError("--from is after --to")
+        except ValueError as e:
+            out(f"error: {e}")
+            return 2
+        rows = store.read_earnings(sym[0], start, end)
+        for r in rows:
+            num = lambda v: "-" if v is None else f"{v:g}"      # noqa: E731
+            out(f"{r['report_date']}  period {r['period_end'] or '-':10}  {r['timing']:13}  est {num(r['estimate']):>8}  "
+                f"act {num(r['actual']):>8}  {r['currency'] or '-':3}  ({r['provider']}, fetched {r['fetched_at']})")
+        if not rows:
+            out(f"no stored earnings for {sym[0]}" + (" in that window" if (start or end) else "")
+                + " (fetch with: datafeeder earnings collect SYMBOL --from D --to D)")
+        nxt = store.earnings_next(sym[0], earnings.market_today(store, clock).isoformat())
+        out(f"next report: {nxt or 'none stored'}")
+        return 0
+    try:
+        start, end = _earnings_window(args, store, clock)
+        if args.list and args.symbols:
+            raise ValueError("give SYMBOL... or --list NAME, not both")
+        if not args.list and not args.symbols:
+            raise ValueError("give SYMBOL... or --list NAME")
+        raw = earnings.list_symbols(store, args.list) if args.list else args.symbols
+    except ValueError as e:
+        out(f"error: {e}")
+        return 2
+    symbols = _symbols_arg(raw, out)
+    if symbols is None:
+        return 2
+    if not symbols:
+        out(f"error: the list {args.list} has no active members")
+        return 2
+    name = args.provider or "eodhd"
+    adapter = next((p["adapter"] for p in settings.stored_providers(store) if p["name"] == name),
+                   name if name in providers_mod.ADAPTERS else None)
+    if adapter is None or not getattr(providers_mod.ADAPTERS[adapter], "supports_earnings", False):
+        out(f"error: provider {name!r} has no earnings calendar (only eodhd has one)")
+        return 2
+    provider = providers_mod.make_provider(adapter)
+    provider.name = name
+    own = fetcher is None
+    if own:
+        fetcher = HttpFetcher(settings.stored_domains(store), contact=resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0],
+                              min_interval=settings.min_interval(store))
+    try:
+        r = earnings.collect(symbols, store, provider, fetcher, clock, start, end)
+    finally:
+        if own:
+            fetcher.close()
+    out(f"{r['provider']:12} earnings {r['from']} .. {r['to']}: {r['new']} new, {r['revised']} revised, {r['unchanged']} unchanged, "
+        f"{r['moved']} moved; {r['requests']} requests")
+    if r["symbols_without_rows"]:
+        out(f"{'':12} no report in the window for: {', '.join(r['symbols_without_rows'])} (ETFs and indices have none)")
+    if r["skipped"]:
+        out(f"{'':12} {r['skipped']} entries skipped (unreadable report_date, a code not asked for, or outside the window)")
+    for err in r["errors"][:20]:
+        out(f"{'':12} error: {err[:300]}")
+    return 1 if r["errors"] else 0
+
+
 def _read_symbol(raw, store, clock, out):
     """The stored symbol to read (a futures alias is resolved now and shown), or None after printing the error."""
     sym = _symbols_arg([raw], out, "read")
@@ -1147,6 +1245,20 @@ def build_parser():
     lk.add_argument("--provider", help="adapter to use (default: eodhd)")
     lk.add_argument("--yes", action="store_true", help="purge: really delete (without it purge only shows the counts)")
     lk.add_argument("--dry-run", action="store_true", help="purge: show the counts, delete nothing (the default)")
+    er = fs.add_parser("earnings", help="earnings calendar: next and past report dates per symbol (eodhd; never scheduled)")
+    ers = er.add_subparsers(dest="earnings_cmd", required=True)
+    ec = ers.add_parser("collect", help="fetch and store the calendar for a window you give (no default window; takes the writer lock)")
+    ec.add_argument("symbols", nargs="*", metavar="SYMBOL", help="stocks (or use --list)")
+    ec.add_argument("--list", help="the active members of this ticker list")
+    ec.add_argument("--from", dest="start", help="first report date YYYY-MM-DD (with --to)")
+    ec.add_argument("--to", dest="end", help="last report date YYYY-MM-DD (with --from)")
+    ec.add_argument("--days-back", type=int, help="from = market today minus M days (with --days-ahead)")
+    ec.add_argument("--days-ahead", type=int, help="to = market today plus N days (with --days-back)")
+    ec.add_argument("--provider", help="adapter with an earnings calendar (default: eodhd, the only one)")
+    esh = ers.add_parser("show", help="stored report dates of one symbol and the next one")
+    esh.add_argument("symbol")
+    esh.add_argument("--from", dest="start", help="YYYY-MM-DD")
+    esh.add_argument("--to", dest="end", help="YYYY-MM-DD")
     b = fs.add_parser("bars", help="stored daily bars, oldest first")
     b.add_argument("symbol")
     b.add_argument("--start", help="YYYY-MM-DD")

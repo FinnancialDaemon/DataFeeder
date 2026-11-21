@@ -531,6 +531,7 @@ class EodhdProvider:
     timeframes = ("1d",)
     range_by_days = True
     quotes = False                    # bars only: the collector skips the quote step (not a failure)
+    supports_earnings = True          # the earnings calendar (`datafeeder earnings collect`); never part of the bars path
     supports_lookup_quote = True      # ONLY the one-time `datafeeder lookup` reads /real-time; the scheduled path never does
     incremental_window_days = 14      # an incremental run reads only the last 14 days (+ the splits since); a split in the overlap = one full refetch
 
@@ -609,6 +610,55 @@ class EodhdProvider:
     def parse_quote(self, text: str) -> dict:
         raise FeedError("eodhd gives bars only here (quotes are not implemented)")
 
+    # earnings calendar (`datafeeder earnings collect`, earnings.py) ------------------------------------------------------
+    def earnings_codes(self, symbols) -> dict[str, list[str]]:
+        """EODHD code -> the symbols asked for under it (BRK.B and BRK-B both map to BRK-B.US, the bars mapping). An index or
+        a futures symbol has no earnings: FeedError."""
+        codes: dict[str, list[str]] = {}
+        for raw in symbols:
+            code, index = self._code(raw)
+            if index:
+                raise FeedError(f"{raw}: an index has no earnings calendar")
+            sym = check_symbol(raw)
+            if sym not in codes.setdefault(code, []):
+                codes[code].append(sym)
+        return codes
+
+    def earnings_request(self, symbols, start: str, end: str) -> Request:
+        """GET /api/calendar/earnings?symbols=A.US,B.US&from=&to=&fmt=json (shape UNVERIFIED against the real API; see
+        parse_earnings). `start` and `end` are inclusive dates YYYY-MM-DD chosen by the caller (no default window)."""
+        codes = self.earnings_codes(symbols)
+        token = read_eodhd_token(self._token_file)
+        params = {"fmt": "json", "symbols": ",".join(codes), "from": _eodhd_date(start), "to": _eodhd_date(end)}
+        return Request(f"{EODHD_URL}/calendar/earnings", params, secret_params={"api_token": token}, retry_rate_limit=False)
+
+    def parse_earnings(self, text: str, codes: dict) -> tuple[list[dict], int]:
+        """The calendar answer as rows {symbol, report_date, period_end, timing, currency, estimate, actual}, plus how many
+        entries were skipped. Expected (documented, NOT verified from this repo): {"type": "Earnings", ..., "earnings": [{code,
+        report_date, date (fiscal period end), before_after_market, currency, actual, estimate, difference, percent}]}; a bare
+        list is accepted too. Tolerant per entry: an entry that is not an object, has no valid report_date or names a code not
+        asked for is skipped (counted); an unreadable period_end, number or currency becomes null; an unknown timing is
+        `unknown`. An answer that is not JSON or has no list is refused (nothing stored)."""
+        payload = _eodhd_json(text, "earnings")
+        items = payload.get("earnings") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            raise FeedError("unreadable eodhd earnings (no list of earnings in the answer)")
+        wanted = {str(k).upper(): v for k, v in codes.items()}
+        rows, skipped = [], 0
+        for item in items:
+            syms = wanted.get(str(item.get("code", "")).strip().upper()) if isinstance(item, dict) else None
+            report = _opt_date(item.get("report_date")) if syms else None
+            if not syms or report is None:
+                skipped += 1
+                continue
+            cur = item.get("currency")
+            for sym in syms:
+                rows.append({"symbol": sym, "report_date": report, "period_end": _opt_date(item.get("date")),
+                             "timing": earnings_timing(item.get("before_after_market")),
+                             "currency": cur.upper() if isinstance(cur, str) and _CURRENCY_RE.match(cur) else None,
+                             "estimate": _opt_num(item.get("estimate")), "actual": _opt_num(item.get("actual"))})
+        return rows, skipped
+
     @staticmethod
     def _ratios(raw) -> list[tuple[str, float]]:
         payload = _eodhd_json(raw, "splits") if isinstance(raw, str) else raw
@@ -662,6 +712,36 @@ class EodhdProvider:
             if good_bar(bar):
                 bars[ts] = bar
         return [bars[k] for k in sorted(bars)]
+
+
+_CURRENCY_RE = re.compile(r"^[A-Za-z]{3}\Z")
+_TIMING_WORDS = {"aftermarket": "after_market", "afterclose": "after_market", "amc": "after_market",
+                 "beforemarket": "before_market", "beforeopen": "before_market", "bmo": "before_market"}
+
+
+def earnings_timing(value) -> str:
+    """A provider's report timing as before_market | after_market | unknown (anything not recognised is unknown)."""
+    if not isinstance(value, str):
+        return "unknown"
+    return _TIMING_WORDS.get(re.sub(r"[\s_-]+", "", value).lower(), "unknown")
+
+
+def _opt_date(value) -> str | None:
+    try:
+        return _eodhd_date(value)
+    except FeedError:
+        return None
+
+
+def _opt_num(value) -> float | None:
+    """A finite number (or a numeric string) as float; anything else None (tolerant: an odd value is not stored)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        v = float(value) if isinstance(value, (int, float, str)) else None
+    except ValueError:
+        return None
+    return v if v is not None and math.isfinite(v) else None
 
 
 def _is_num(x) -> bool:

@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
+from datafeeder import earnings as earnings_mod
 from datafeeder import futures as futures_mod
 from datafeeder import lists as lists_mod
 from datafeeder import lookup as lookup_mod
@@ -51,6 +52,9 @@ QUOTE_FIELDS = ("symbol", "ts", "source", "price", "bid", "ask", "volume", "prev
 ADJUSTMENT_FIELDS = ("symbol", "timeframe", "detected_at", "source", "anchor_ts", "old_close", "new_close", "ratio",
                      "tolerance", "bars_rewritten")
 SYMBOL_ROW_FIELDS = ("symbol", "bars", "first_bar", "last_bar", "last_quote")
+EARNINGS_FIELDS = earnings_mod.ITEM_FIELDS
+MAX_EARNINGS_DAYS = 366            # widest from..to window of /v1/earnings (also the default when `to` is omitted)
+MAX_EARNINGS_ITEMS = 400           # row cap (a 367-day window holds at most 367 report dates of one symbol)
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 RULE = "datafeeder request validation"
 
@@ -155,6 +159,7 @@ ROUTES = (        # all GET: the API has no write route
     _route("GET", f"{P}/levels", "levels", SCOPE),
     _route("GET", f"{P}/futures", "futures", SCOPE),
     _route("GET", f"{P}/lookup", "lookups", SCOPE),
+    _route("GET", f"{P}/earnings", "earnings", SCOPE),
 )
 QUALITY_RANK = {"realtime": 0, "official": 1, "n/a": 1, "delayed": 2, "unofficial": 3}     # worst wins when one answer mixes sources
 
@@ -480,6 +485,39 @@ class FeederApp:
         qualities = [quality_of(lists_mod.provider_adapter(store, r["provider"]) or "") for r in rows] + (["delayed"] if rows else [])
         return {"lookups": rows, "note": lookup_mod.DELAYED_NOTE + "; one-time retrievals, not maintained",
                 "quality": _worst(qualities)}
+
+    def _h_earnings(self, params, query):
+        """Stored earnings report dates of ONE stock: `symbol` and `from` required, `to` optional (at most from + 366 days, the
+        default). `next_report_date` = the first stored report_date on or after today (market time zone), whatever the window.
+        A symbol with no stored earnings at all is 404. Collecting is CLI-only (`datafeeder earnings collect`)."""
+        _unknown(query, {"symbol", "from", "to"})
+        if "symbol" not in query:
+            _fail(422, "missing_field", "symbol is required", RULE)
+        symbol = _symbol(query["symbol"])
+        if futures_mod.is_future(symbol):
+            _fail(422, "invalid_field", "earnings exist for stocks only, not for futures symbols", RULE)
+        start, end = _day(query, "from"), _day(query, "to")
+        if start is None:
+            _fail(422, "missing_field", "from is required (YYYY-MM-DD)", RULE)
+        try:
+            widest = (date.fromisoformat(start) + timedelta(days=MAX_EARNINGS_DAYS)).isoformat()
+        except OverflowError:       # from near year 9999
+            widest = date.max.isoformat()
+        if end is None:
+            end = widest
+        elif end < start:
+            _fail(422, "invalid_field", "from is after to", RULE)
+        elif end > widest:
+            _fail(422, "invalid_field", f"to may be at most {MAX_EARNINGS_DAYS} days after from", RULE)
+        store = self.ctx.store
+        if not store.earnings_known(symbol):
+            _fail(404, "not_found", "no stored earnings for this symbol", "datafeeder resources")
+        rows = store.read_earnings(symbol, start, end, MAX_EARNINGS_ITEMS)
+        today = earnings_mod.market_today(store, self.ctx.clock).isoformat()
+        qualities = [quality_of(lists_mod.provider_adapter(store, n) or (n if n in ADAPTERS else ""))
+                     for n in store.earnings_providers(symbol)]
+        return {"symbol": symbol, "from": start, "to": end, "items": [earnings_mod.item(r) for r in rows],
+                "next_report_date": store.earnings_next(symbol, today), "quality": _worst(qualities)}
 
     def _h_futures(self, params, query):
         """The futures configuration the person set at the CLI, with each root's collected contracts and today's front contract."""

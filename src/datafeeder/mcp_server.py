@@ -41,6 +41,7 @@ TOOLS = (
     Tool("list_levels", "/v1/levels"),
     Tool("list_futures", "/v1/futures"),
     Tool("list_lookups", "/v1/lookup"),
+    Tool("get_earnings", "/v1/earnings"),
     Tool("get_datafeeder_health", "/v1/health"),
 )
 BY_NAME = {t.name: t for t in TOOLS}
@@ -130,6 +131,10 @@ def _asof(value):
     return value
 
 
+def _need(name):
+    raise _tool_error(f"{name} is required (YYYY-MM-DD)")
+
+
 def _path(template, **parts):
     return template.format(**{k: quote(str(v), safe="") for k, v in parts.items()})
 
@@ -142,6 +147,7 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
         "execution) and `as_of`. An empty bar list means nothing is stored for that symbol, not that it has no market. "
         "Futures (ES, NQ, ...) use symbols like ES:FUT:2026-12 (a contract) or ES:FUT:front (resolved on read to the current "
         "front contract; see list_futures); their `quality` is `unofficial` or `delayed`, never real time. "
+        "Earnings report dates the person collected are read with get_earnings (only what was collected is there). "
         "There are no indicators, scores or news here and no tool changes anything."))
 
     def go(tool_name, *, query=None, **parts):
@@ -232,6 +238,17 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
         """Symbols the person fetched ONCE with `datafeeder lookup` (not in any list or level): last_bar, looked_up_at,
         maintained=false (nobody refreshes them), delayed quotes. Read their bars with get_bars. Starting a lookup is CLI-only."""
         return go("list_lookups")
+
+    @server.tool()
+    def get_earnings(symbol: str, from_date: str, to_date: str | None = None) -> str:
+        """Stored earnings report dates of ONE stock (e.g. NVDA), to check whether a holding window crosses a report (gap risk).
+        `from_date` (YYYY-MM-DD) is required; `to_date` is optional, at most 366 days later (the default). Items, by report_date:
+        report_date, period_end (fiscal period end), timing (before_market | after_market | unknown), estimate, actual, currency,
+        fetched_at. `next_report_date` is the first stored report on or after today, or null. Only what the person collected
+        (`datafeeder earnings collect`) is stored: an empty window is not proof of no report, and a symbol with nothing stored
+        is an error (not found); check fetched_at for staleness. Dates can move. Returns JSON text."""
+        return go("get_earnings", query={"symbol": symbol, "from": _day(from_date, "from_date") or _need("from_date"),
+                                         "to": _day(to_date, "to_date")})
 
     @server.tool()
     def get_datafeeder_health() -> str:

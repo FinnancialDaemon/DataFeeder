@@ -234,6 +234,31 @@ lookup). They are in no list or level and are never collected on a schedule. No 
 provider or a list already held them: the lookup then wrote only the quote). Read the data with `/v1/bars/{symbol}` and
 `/v1/quotes/{symbol}`; the quote is delayed. `quality` is at least `delayed` whenever any row exists.
 
+### GET /v1/earnings
+
+Stored earnings report dates of ONE stock (to see whether a holding window crosses a report: gap risk). Collecting is CLI-only
+(`datafeeder earnings collect`, see `docs/datafeeder.md`); this route only reads what was stored. Parameters: `symbol` (required,
+a stock symbol; a futures symbol is 422), `from` (required, YYYY-MM-DD), `to` (optional, YYYY-MM-DD, at most `from` + 366 days,
+which is also the default when omitted; `to` before `from` or beyond that is 422). Unknown parameters are 422. A symbol with no
+stored earnings at all is **404** `not_found`. At most 400 items (a 367-day window cannot hold more for one symbol).
+
+```json
+{"as_of": "...", "provider": "datafeeder", "quality": "official",
+ "symbol": "AAPL", "from": "2025-10-01", "to": "2026-06-30",
+ "items": [{"report_date": "2025-10-30", "period_end": "2025-09-30", "timing": "after_market", "estimate": 1.77, "actual": 1.85,
+            "currency": "USD", "fetched_at": "2026-01-05T12:00:00.000000Z"},
+           {"report_date": "2026-01-29", "period_end": "2025-12-31", "timing": "after_market", "estimate": 2.35, "actual": null,
+            "currency": "USD", "fetched_at": "2026-01-05T12:00:00.000000Z"}],
+ "next_report_date": "2026-01-29"}
+```
+
+`items` are ordered by `report_date` (the announcement day; `period_end` is the fiscal period end). `timing` is `before_market`,
+`after_market` or `unknown`. `estimate`, `actual`, `period_end` and `currency` may be `null`. `next_report_date` is the first stored
+`report_date` on or after today in the market clock's time zone, independent of the window, or `null`. Only what the person
+collected is stored: an empty `items` is not proof that no report falls in the window; check `fetched_at` (dates can move: a
+re-fetch replaces a re-dated report). `quality` is that of the providers that wrote the rows (`official` for `eodhd`).
+**The EODHD earnings-calendar format is unverified** against the real API from this repo (tolerant parser; see `docs/datafeeder.md`).
+
 ### GET /v1/levels
 
 The collection levels (data granularities) and, for each, what is collected. No parameters.
@@ -378,6 +403,6 @@ the shipped example (`cboe`) is labelled "example, not a recommendation".
 This is **v1**. Within `/v1` changes are additive only: new routes, new optional query parameters, new response fields.
 Existing routes, parameters, field names, `code` values and status codes will not be removed or change meaning; a breaking
 change would be `/v2`. Consumers must ignore response fields they do not know. `reason` text is not part of the contract.
-The token shape is not part of the contract; treat a token as an opaque string. The futures symbol forms, the `/v1/futures` route, the `resolved*` fields, the `resolved` map, the 409 `front_unresolved` code and the `unofficial` quality value are additive
+The token shape is not part of the contract; treat a token as an opaque string. The `/v1/earnings` route (2026-11-21) is additive. The futures symbol forms, the `/v1/futures` route, the `resolved*` fields, the `resolved` map, the 409 `front_unresolved` code and the `unofficial` quality value are additive
 (stock symbols and their responses are unchanged); readers must treat an unknown `quality` value as no better than `unofficial`. Planned additive changes: more `timeframe`
 values, a per-bar `source`.
