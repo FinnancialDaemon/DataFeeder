@@ -47,7 +47,9 @@ TOOLS = (
 BY_NAME = {t.name: t for t in TOOLS}
 
 # REST routes with no tool, with the reason (a test checks that every route has a tool or is listed here).
-NOT_EXPOSED: dict = {}
+NOT_EXPOSED: dict = {
+    "/v1/earnings/calendar": "Market-wide earnings calendar window for the deterministic Stage-1 earnings filter (`analysts radar earnings`), not an agent tool (agents check one symbol's report dates with get_earnings).",
+}
 
 def mark_untrusted(value, key=None):
     """Wrap every text under an UNTRUSTED_KEYS key as {"untrusted": true, "text": ...}."""

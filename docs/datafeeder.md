@@ -182,7 +182,7 @@ narrows it; default provider `eodhd` (any adapter name; the provider need not be
 - **Table `adhoc_symbols`** (both backends, in `db migrate`): symbol, provider, first/last_lookup_at, lookups, bars_first/last, requests,
   `owns_bars` (1 only when the lookup created the bars; sticky). `GET /v1/lookup` and the MCP tool `list_lookups` list them with
   `last_bar`, `looked_up_at`, live `maintained`. There is NO REST/MCP way to start a lookup (the API stays read-only).
-- **Purge:** `datafeeder lookup purge SYMBOL... [--dry-run|--yes]` (flags after the symbols): without `--yes` it only prints the counts.
+- **Purge:** `datafeeder lookup purge SYMBOL... [--dry-run|--yes]` (flags after the symbols): without `--yes` it only prints the counts (`--dry-run` is only for `lookup purge`; passing `--dry-run` to `datafeeder lookup SYMBOL` or `lookup list` is refused with exit code 2 without fetching or writing anything).
   Deletes only for symbols in `adhoc_symbols` and not maintained by a list or the watchlist; bars, `bars_log` and adjustment events only
   when `owns_bars`; quotes only of the lookup's provider; one `lists_history` row per symbol (subject `lookup:SYMBOL`). `lookup list`
   shows the ad-hoc symbols. `list` and `purge` are verbs only in lowercase as the first word.
@@ -192,11 +192,19 @@ narrows it; default provider `eodhd` (any adapter name; the provider need not be
 Next and past earnings report dates per stock, so a reader can tell whether a swing trade's holding window crosses a report (gap risk).
 Mechanism only: the person chooses the symbols and the window every time; there is **no default window and no schedule** (the daemon
 never collects earnings).
-- **CLI:** `datafeeder earnings collect (SYMBOL... | --list NAME) (--from D --to D | --days-back M --days-ahead N) [--provider NAME]`
-  (exactly one complete pair; `--days-*` count from today in the market clock's time zone; takes the writer lock like `collect`) and
-  `datafeeder earnings show SYMBOL [--from D] [--to D]` (stored rows plus the next report date; read-only). `--list` uses the list's
-  active members. Default provider `eodhd`, the only adapter with `supports_earnings`; it need not be enabled, but its token file
-  (`<home>/secrets/eodhd.token`), the domain allow-list (`eodhd.com`) and `min-interval` apply as for bars. Exit 1 when any symbol or
+- **CLI:** `datafeeder earnings collect (SYMBOL... | --list NAME | --all) (--from D --to D | --days-back M --days-ahead N) [--provider NAME] [--json]`
+  (exactly one complete pair; `--days-*` count from today in the market clock's time zone; takes the writer lock like `collect`),
+  `datafeeder earnings show SYMBOL [--from D] [--to D]` (stored rows plus the next report date; read-only), and
+  `datafeeder earnings calendar (--from D --to D | --days-back M --days-ahead N) [--limit N] [--json]` (all stored rows in the window).
+  `--list` uses the list's active members; `--all` collects the full calendar across all symbols from `alphavantage` (default for `--all`, 3-month forward CSV in one call, key in `<home>/secrets/alphavantage.token`, domain `www.alphavantage.co`) or `nasdaq` (day-by-day JSON with `market_cap` and `num_estimates`, free/unofficial, domain `api.nasdaq.com`).
+  **Main source and enrichment (2026-11-27):** `nasdaq` is marked `calendar_enrich_only`: where another provider holds the report (same date, else the same
+  `period_end`), it writes only `market_cap`, `num_estimates` and missing fields; that row keeps its date, provider, estimate and timing. Where no other provider has the
+  report, its row is stored; it moves or deletes only its own rows. When the main source later stores another date for the same period, the old row is logged as
+  `moved` and its `market_cap` and `num_estimates` pass to the new row. Null never replaces a stored value.
+  **Before the first collection** allow both hosts (`datafeeder domains allow www.alphavantage.co`, `datafeeder domains allow api.nasdaq.com`) and save the
+  Alpha Vantage key. Response shapes checked on 2026-11-27 with one public sample each (Alpha Vantage `demo` key: timings are `pre-market`, `post-market` or empty;
+  Nasdaq answers `rows: null` on a closed day); never run through these adapters against the real service with the person's key.
+  Default provider for per-symbol collection is `eodhd`; the provider need not be enabled, but its token file, the domain allow-list and `min-interval` apply as for bars. Exit 1 when any symbol or
   batch failed (the others are still stored), 2 for a usage error.
 - **Provider:** `EodhdProvider.earnings_request` = `GET https://eodhd.com/api/calendar/earnings?api_token=…&fmt=json&symbols=A.US,B.US&from=&to=`
   (token in `secret_params`, never logged; 429 not retried), up to `earnings.BATCH` (50) symbols per request. Symbols map like bars
@@ -215,7 +223,7 @@ never collects earnings).
   `report_date` (the company moved the date) is removed from `earnings` and logged as `moved`, unless that row already has an
   `actual` (that report happened; a second report of the same period is never dropped). Rows the provider returns outside
   `from..to` are not stored (counted as skipped; EODHD documents that `symbols` filters the date window, unverified here).
-- **Read:** `GET /v1/earnings?symbol=&from=&to=` (read scope; see `docs/datafeeder_api.md`) and the MCP tool `get_earnings`.
+- **Read:** `GET /v1/earnings?symbol=&from=&to=` (one symbol; MCP tool `get_earnings`) and `GET /v1/earnings/calendar?from=&to=[&limit=]` (all symbols in a date range, up to 93 days; read scope; see `docs/datafeeder_api.md`).
 
 ## Fetching (`fetch.py`)
 `HttpFetcher`: GET only, **domain allow-list** (exact host match, case-insensitive, nothing allowed by default; refused before

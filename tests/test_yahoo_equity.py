@@ -67,7 +67,8 @@ def test_identity_registry_and_example():
     assert ex["yahoo_equity"] == {"name": "yahoo_equity", "adapter": "yahoo_equity",
                                   "hosts": ["query1.finance.yahoo.com"], "quality": "unofficial"}
     assert "enabled" not in ex["yahoo_equity"] and "interval_s" not in ex["yahoo_equity"]
-    assert providers.EXAMPLE_ALLOWED_DOMAINS == ("cdn-api.cboe.com", "query1.finance.yahoo.com", "api.tiingo.com", "eodhd.com")
+    assert providers.EXAMPLE_ALLOWED_DOMAINS == ("cdn-api.cboe.com", "query1.finance.yahoo.com", "api.tiingo.com", "eodhd.com",
+                                                 "www.alphavantage.co", "api.nasdaq.com")
 
 
 def test_the_futures_adapter_is_untouched():

@@ -53,8 +53,11 @@ ADJUSTMENT_FIELDS = ("symbol", "timeframe", "detected_at", "source", "anchor_ts"
                      "tolerance", "bars_rewritten")
 SYMBOL_ROW_FIELDS = ("symbol", "bars", "first_bar", "last_bar", "last_quote")
 EARNINGS_FIELDS = earnings_mod.ITEM_FIELDS
+EARNINGS_CALENDAR_FIELDS = earnings_mod.CALENDAR_FIELDS
 MAX_EARNINGS_DAYS = 366            # widest from..to window of /v1/earnings (also the default when `to` is omitted)
 MAX_EARNINGS_ITEMS = 400           # row cap (a 367-day window holds at most 367 report dates of one symbol)
+MAX_EARNINGS_CALENDAR_DAYS = 93    # widest from..to window of /v1/earnings/calendar
+MAX_EARNINGS_CALENDAR_LIMIT = 5000
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 RULE = "datafeeder request validation"
 
@@ -160,6 +163,7 @@ ROUTES = (        # all GET: the API has no write route
     _route("GET", f"{P}/futures", "futures", SCOPE),
     _route("GET", f"{P}/lookup", "lookups", SCOPE),
     _route("GET", f"{P}/earnings", "earnings", SCOPE),
+    _route("GET", f"{P}/earnings/calendar", "earnings_calendar", SCOPE),
 )
 QUALITY_RANK = {"realtime": 0, "official": 1, "n/a": 1, "delayed": 2, "unofficial": 3}     # worst wins when one answer mixes sources
 
@@ -518,6 +522,37 @@ class FeederApp:
                      for n in store.earnings_providers(symbol)]
         return {"symbol": symbol, "from": start, "to": end, "items": [earnings_mod.item(r) for r in rows],
                 "next_report_date": store.earnings_next(symbol, today), "quality": _worst(qualities)}
+
+    def _h_earnings_calendar(self, params, query):
+        """Stored earnings calendar rows across all symbols for `from..to` (both required, at most 93 days apart)."""
+        _unknown(query, {"from", "to", "limit"})
+        start, end = _day(query, "from"), _day(query, "to")
+        if start is None:
+            _fail(422, "missing_field", "from is required (YYYY-MM-DD)", RULE)
+        if end is None:
+            _fail(422, "missing_field", "to is required (YYYY-MM-DD)", RULE)
+        if end < start:
+            _fail(422, "invalid_field", "from is after to", RULE)
+        try:
+            widest = (date.fromisoformat(start) + timedelta(days=MAX_EARNINGS_CALENDAR_DAYS)).isoformat()
+        except OverflowError:
+            widest = date.max.isoformat()
+        if end > widest:
+            _fail(422, "invalid_field", f"to may be at most {MAX_EARNINGS_CALENDAR_DAYS} days after from", RULE)
+        limit = MAX_EARNINGS_CALENDAR_LIMIT
+        if "limit" in query:
+            raw = query["limit"]
+            if not (raw.isascii() and raw.isdecimal()) or not 1 <= int(raw) <= MAX_EARNINGS_CALENDAR_LIMIT:
+                _fail(422, "invalid_field", f"limit must be a whole number from 1 to {MAX_EARNINGS_CALENDAR_LIMIT}", RULE)
+            limit = int(raw)
+        store = self.ctx.store
+        rows = store.read_earnings_calendar(start, end, limit + 1)      # one extra row: was the answer cut?
+        truncated, rows = len(rows) > limit, rows[:limit]
+        providers = store.earnings_calendar_providers(start, end)
+        qualities = [quality_of(lists_mod.provider_adapter(store, n) or (n if n in ADAPTERS else "")) for n in providers]
+        items = [earnings_mod.calendar_item(r) for r in rows]
+        return {"from": start, "to": end, "providers": providers, "count": len(items),
+                "truncated": truncated, "items": items, "quality": _worst(qualities)}
 
     def _h_futures(self, params, query):
         """The futures configuration the person set at the CLI, with each root's collected contracts and today's front contract."""

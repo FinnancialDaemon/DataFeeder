@@ -402,10 +402,10 @@ def inst(temp_home):
     return get_instance("paper", temp_home)
 
 
-def cli(inst, *argv, fetcher=None):
+def cli(inst, *argv, fetcher=None, clock=None):
     lines = []
     code = df_cli.run(df_cli.build_parser().parse_args(list(argv)), inst, out=lambda t="": lines.append(str(t)),
-                      clock=FakeClock(NOW), fetcher=fetcher)
+                      clock=clock or FakeClock(NOW), fetcher=fetcher)
     return code, "\n".join(lines)
 
 
@@ -471,6 +471,41 @@ def test_cli_purge_refuses_non_adhoc_and_exits_1(inst, cli_tok):
 def test_cli_uppercase_purge_and_list_are_symbols_not_verbs(inst, cli_tok):
     code, text = cli(inst, "lookup", "PURGE", fetcher=Fetcher())
     assert "purge" in text.lower() and "dry run" not in text.lower()
+
+
+@pytest.mark.parametrize("argv", [("lookup", "AAPL", "--dry-run"), ("lookup", "list", "--dry-run")])
+def test_cli_lookup_and_list_dry_run_refuses_before_store_or_network(inst, cli_tok, argv):
+    f = Fetcher()
+    code, text = cli(inst, *argv, fetcher=f)
+    assert code == 2
+    assert "datafeeder lookup purge" in text
+    assert f.calls == []
+    assert not inst.market_db.exists()
+
+
+def test_cli_lookup_json_and_next_day_incremental_relookup(inst, cli_tok):
+    f1 = Fetcher()
+    code, out1 = cli(inst, "lookup", "aapl", "--json", fetcher=f1, clock=FakeClock(NOW))
+    assert code == 0, out1
+    d1 = json.loads(out1)
+    assert d1["symbol"] == "AAPL" and d1["provider"] == "eodhd"
+    assert d1["maintained"] is False and d1["delayed"] is True
+    assert d1["bars_count"] == 4 and d1["bars_new"] == 4
+    assert d1["first_bar"] == "2025-12-29" and d1["last_bar"] == "2026-01-02"
+    assert d1["quote"]["price"] == 344.61 and not d1["errors"]
+
+    clk2 = FakeClock(NOW + timedelta(days=1))
+    f2 = Fetcher(rows=BARS + eod(("2026-01-05", 104.5)))
+    code2, out2 = cli(inst, "lookup", "AAPL", "--json", fetcher=f2, clock=clk2)
+    assert code2 == 0, out2
+    d2 = json.loads(out2)
+    assert d2["bars_new"] == 1 and d2["bars_count"] == 5
+    assert d2["first_bar"] == "2025-12-29" and d2["last_bar"] == "2026-01-05"
+
+    bars_out = cli(inst, "bars", "AAPL", clock=clk2)[1].splitlines()
+    assert len(bars_out) == 5
+    assert bars_out[0].startswith("2025-12-29") and "100" in bars_out[0]
+    assert bars_out[-1].startswith("2026-01-05") and "104.5" in bars_out[-1]
 
 
 # ---- REST, MCP -----------------------------------------------------------------------------------------------------------

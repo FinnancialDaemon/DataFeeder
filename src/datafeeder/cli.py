@@ -23,8 +23,9 @@
     collect backfill [--days N] [--provider NAME] SYMBOL...   (add OLDER bars to symbols already stored; refuses a re-adjusted history)
     lookup SYMBOL [--days N] [--provider NAME]       ONE retrieval of the quote (delayed) and the history; no subscription, never scheduled
     lookup list | lookup purge SYMBOL... [--dry-run|--yes]   (the ad-hoc symbols; purge deletes only what a lookup wrote, needs --yes)
-    earnings collect (SYMBOL...|--list NAME) (--from D --to D | --days-back M --days-ahead N) [--provider NAME]
+    earnings collect (SYMBOL...|--list NAME|--all) (--from D --to D | --days-back M --days-ahead N) [--provider NAME]
     earnings show SYMBOL [--from D] [--to D]         (earnings calendar: report dates; no default window, never scheduled)
+    earnings calendar (--from D --to D | --days-back M --days-ahead N) [--limit N] [--json]
     bars SYMBOL [--start D] [--end D] [--limit N]    stored daily bars
     symbols                                          what is stored, per symbol
     quote SYMBOL                                     the last stored quote
@@ -76,6 +77,9 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
             return _mcp(args, instance)
         if cmd == "db":
             return dbcmd.run(args, instance, clock, out)
+        if cmd == "lookup" and _lookup_verb(args) != "purge" and args.dry_run:
+            out("error: datafeeder lookup SYMBOL fetches and writes; --dry-run only applies to 'datafeeder lookup purge'")
+            return 2
         seeding = cmd == "lists" and getattr(args, "lists_cmd", None) == "seed" and not args.no_backfill      # seed fetches and writes bars
         writes = cmd == "collect" or seeding or (cmd == "lookup" and _lookup_writes(args)) or (cmd == "earnings" and args.earnings_cmd == "collect")
         store = dbconfig.open_store(instance, clock, writer=writes)
@@ -822,14 +826,21 @@ def _lookup_verb(args):
 
 def _lookup_writes(args) -> bool:
     verb = _lookup_verb(args)
-    return verb is None or (verb == "purge" and args.yes and not args.dry_run)
+    return (verb is None and not args.dry_run) or (verb == "purge" and args.yes and not args.dry_run)
 
 
 def _lookup(args, store, clock, fetcher, out):
-    """`lookup SYMBOL [--days N] [--provider NAME]`: ONE retrieval (lookup.py). No list, level, watchlist or schedule is touched."""
+    """`lookup SYMBOL [--days N] [--provider NAME] [--json]`: ONE retrieval (lookup.py). No list, level, watchlist or schedule is touched."""
     verb = _lookup_verb(args)
+    if verb != "purge" and args.dry_run:
+        out("error: datafeeder lookup SYMBOL fetches and writes; --dry-run only applies to 'datafeeder lookup purge'")
+        return 2
     if verb == "list":
         rows = lookup.list_adhoc(store)
+        if getattr(args, "as_json", False):
+            import json
+            out(json.dumps({"lookups": rows}, sort_keys=True))
+            return 0
         for r in rows:
             out(f"{r['symbol']:10} {r['provider']:8} looked up {r['last_lookup_at']} ({r['lookups']}x, {r['requests']} requests)  "
                 f"bars {r['bars_first'] or '-'}..{r['bars_last'] or '-'}  last bar {r['last_bar'] or '-'}  not maintained; quote delayed")
@@ -861,6 +872,10 @@ def _lookup(args, store, clock, fetcher, out):
     finally:
         if own:
             fetcher.close()
+    if getattr(args, "as_json", False):
+        import json
+        out(json.dumps(r, sort_keys=True))
+        return 1 if r["errors"] or not (r["quote"] or r["bars_count"]) else 0
     out(f"{r['symbol']} via {r['provider']}: one-time lookup (not subscribed, not collected on a schedule, not maintained)")
     if r["quote"]:
         q = r["quote"]
@@ -922,7 +937,7 @@ def _earnings_window(args, store, clock):
 
 
 def _earnings(args, store, clock, fetcher, out):
-    """`earnings collect|show`: the earnings calendar (earnings.py). Collect fetches only the window the person gives."""
+    """`earnings collect|show|calendar`: the earnings calendar (earnings.py). Collect fetches only the window the person gives."""
     if args.earnings_cmd == "show":
         sym = _symbols_arg([args.symbol], out)
         if sym is None:
@@ -946,27 +961,56 @@ def _earnings(args, store, clock, fetcher, out):
         nxt = store.earnings_next(sym[0], earnings.market_today(store, clock).isoformat())
         out(f"next report: {nxt or 'none stored'}")
         return 0
+    if args.earnings_cmd == "calendar":
+        try:
+            start, end = _earnings_window(args, store, clock)
+            if args.limit is not None and args.limit <= 0:
+                raise ValueError("--limit must be a positive whole number")
+        except ValueError as e:
+            out(f"error: {e}")
+            return 2
+        rows = store.read_earnings_calendar(start, end, args.limit)
+        items = [earnings.calendar_item(r) for r in rows]
+        if getattr(args, "as_json", False):
+            import json
+            out(json.dumps({"from": start, "to": end, "providers": store.earnings_calendar_providers(start, end),
+                            "count": len(items), "items": items}, sort_keys=True))
+            return 0
+        for r in items:
+            num = lambda v: "-" if v is None else f"{v:g}"      # noqa: E731
+            out(f"{r['report_date']}  {r['symbol']:10}  {r['timing']:13}  est {num(r['estimate']):>8}  "
+                f"mcap {num(r['market_cap']):>12}  ests {r['num_estimates'] if r['num_estimates'] is not None else '-':>3}  ({r['provider']})")
+        if not items:
+            out(f"no stored earnings in {start} .. {end}")
+        return 0
     try:
         start, end = _earnings_window(args, store, clock)
-        if args.list and args.symbols:
-            raise ValueError("give SYMBOL... or --list NAME, not both")
-        if not args.list and not args.symbols:
-            raise ValueError("give SYMBOL... or --list NAME")
-        raw = earnings.list_symbols(store, args.list) if args.list else args.symbols
+        all_flag = getattr(args, "all_symbols", False)
+        modes = sum([bool(all_flag), bool(args.list), bool(args.symbols)])
+        if modes > 1:
+            raise ValueError("give SYMBOL..., --list NAME, or --all, not more than one")
+        if modes == 0:
+            raise ValueError("give SYMBOL..., --list NAME, or --all")
+        raw = None if all_flag else (earnings.list_symbols(store, args.list) if args.list else args.symbols)
     except ValueError as e:
         out(f"error: {e}")
         return 2
-    symbols = _symbols_arg(raw, out)
-    if symbols is None:
-        return 2
-    if not symbols:
-        out(f"error: the list {args.list} has no active members")
-        return 2
-    name = args.provider or "eodhd"
+    symbols = None
+    if not all_flag:
+        symbols = _symbols_arg(raw, out)
+        if symbols is None:
+            return 2
+        if not symbols:
+            out(f"error: the list {args.list} has no active members")
+            return 2
+    name = args.provider or ("alphavantage" if all_flag else "eodhd")
     adapter = next((p["adapter"] for p in settings.stored_providers(store) if p["name"] == name),
                    name if name in providers_mod.ADAPTERS else None)
     if adapter is None or not getattr(providers_mod.ADAPTERS[adapter], "supports_earnings", False):
-        out(f"error: provider {name!r} has no earnings calendar (only eodhd has one)")
+        out(f"error: provider {name!r} has no earnings calendar (supported: eodhd, alphavantage, nasdaq)")
+        return 2
+    if all_flag and not getattr(providers_mod.ADAPTERS[adapter], "supports_calendar_earnings", False):
+        out(f"error: provider {name!r} does not support --all calendar collection (use alphavantage or nasdaq)")
         return 2
     provider = providers_mod.make_provider(adapter)
     provider.name = name
@@ -975,13 +1019,21 @@ def _earnings(args, store, clock, fetcher, out):
         fetcher = HttpFetcher(settings.stored_domains(store), contact=resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0],
                               min_interval=settings.min_interval(store))
     try:
-        r = earnings.collect(symbols, store, provider, fetcher, clock, start, end)
+        if all_flag:
+            r = earnings.collect_calendar(store, provider, fetcher, clock, start, end)
+        else:
+            r = earnings.collect(symbols, store, provider, fetcher, clock, start, end)
     finally:
         if own:
             fetcher.close()
+    if getattr(args, "as_json", False):
+        import json
+        out(json.dumps(r, sort_keys=True))
+        return 1 if r["errors"] else 0
     out(f"{r['provider']:12} earnings {r['from']} .. {r['to']}: {r['new']} new, {r['revised']} revised, {r['unchanged']} unchanged, "
-        f"{r['moved']} moved; {r['requests']} requests")
-    if r["symbols_without_rows"]:
+        f"{r['moved']} moved; {r['requests']} requests"
+        + (f"; {r['symbols_count']} symbols" if all_flag else ""))
+    if not all_flag and r["symbols_without_rows"]:
         out(f"{'':12} no report in the window for: {', '.join(r['symbols_without_rows'])} (ETFs and indices have none)")
     if r["skipped"]:
         out(f"{'':12} {r['skipped']} entries skipped (unreadable report_date, a code not asked for, or outside the window)")
@@ -1245,20 +1297,30 @@ def build_parser():
     lk.add_argument("--provider", help="adapter to use (default: eodhd)")
     lk.add_argument("--yes", action="store_true", help="purge: really delete (without it purge only shows the counts)")
     lk.add_argument("--dry-run", action="store_true", help="purge: show the counts, delete nothing (the default)")
-    er = fs.add_parser("earnings", help="earnings calendar: next and past report dates per symbol (eodhd; never scheduled)")
+    lk.add_argument("--json", action="store_true", dest="as_json", help="print the lookup result as one JSON object")
+    er = fs.add_parser("earnings", help="earnings calendar: next and past report dates per symbol (eodhd, alphavantage, nasdaq; never scheduled)")
     ers = er.add_subparsers(dest="earnings_cmd", required=True)
     ec = ers.add_parser("collect", help="fetch and store the calendar for a window you give (no default window; takes the writer lock)")
-    ec.add_argument("symbols", nargs="*", metavar="SYMBOL", help="stocks (or use --list)")
+    ec.add_argument("symbols", nargs="*", metavar="SYMBOL", help="stocks (or use --list or --all)")
     ec.add_argument("--list", help="the active members of this ticker list")
+    ec.add_argument("--all", action="store_true", dest="all_symbols", help="collect the full calendar across all symbols (alphavantage or nasdaq)")
     ec.add_argument("--from", dest="start", help="first report date YYYY-MM-DD (with --to)")
     ec.add_argument("--to", dest="end", help="last report date YYYY-MM-DD (with --from)")
     ec.add_argument("--days-back", type=int, help="from = market today minus M days (with --days-ahead)")
     ec.add_argument("--days-ahead", type=int, help="to = market today plus N days (with --days-back)")
-    ec.add_argument("--provider", help="adapter with an earnings calendar (default: eodhd, the only one)")
+    ec.add_argument("--provider", help="adapter with an earnings calendar (default: eodhd, or alphavantage with --all)")
+    ec.add_argument("--json", action="store_true", dest="as_json", help="print the collection report as one JSON object")
     esh = ers.add_parser("show", help="stored report dates of one symbol and the next one")
     esh.add_argument("symbol")
     esh.add_argument("--from", dest="start", help="YYYY-MM-DD")
     esh.add_argument("--to", dest="end", help="YYYY-MM-DD")
+    ecal = ers.add_parser("calendar", help="stored report dates across all symbols in a date window")
+    ecal.add_argument("--from", dest="start", help="first report date YYYY-MM-DD (with --to)")
+    ecal.add_argument("--to", dest="end", help="last report date YYYY-MM-DD (with --from)")
+    ecal.add_argument("--days-back", type=int, help="from = market today minus M days (with --days-ahead)")
+    ecal.add_argument("--days-ahead", type=int, help="to = market today plus N days (with --days-back)")
+    ecal.add_argument("--limit", type=int, help="at most N rows")
+    ecal.add_argument("--json", action="store_true", dest="as_json", help="print the calendar as one JSON object")
     b = fs.add_parser("bars", help="stored daily bars, oldest first")
     b.add_argument("symbol")
     b.add_argument("--start", help="YYYY-MM-DD")

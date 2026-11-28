@@ -11,7 +11,7 @@ import math
 import re
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from datafeeder import market, sink
@@ -103,15 +103,16 @@ CREATE TABLE IF NOT EXISTS adhoc_symbols (
 -- (event 'moved': the old report_date and its last values; a row that already has an actual is never dropped as moved).
 CREATE TABLE IF NOT EXISTS earnings (
     symbol TEXT NOT NULL, report_date TEXT NOT NULL, period_end TEXT, timing TEXT NOT NULL, currency TEXT,
-    estimate REAL, actual REAL, provider TEXT NOT NULL, fetched_at TEXT NOT NULL,
+    estimate REAL, actual REAL, market_cap REAL, num_estimates INTEGER, provider TEXT NOT NULL, fetched_at TEXT NOT NULL,
     PRIMARY KEY (symbol, report_date)
 );
 CREATE TABLE IF NOT EXISTS earnings_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, report_date TEXT NOT NULL, period_end TEXT,
-    timing TEXT NOT NULL, currency TEXT, estimate REAL, actual REAL, provider TEXT NOT NULL, fetched_at TEXT NOT NULL,
-    event TEXT NOT NULL
+    timing TEXT NOT NULL, currency TEXT, estimate REAL, actual REAL, market_cap REAL, num_estimates INTEGER,
+    provider TEXT NOT NULL, fetched_at TEXT NOT NULL, event TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS earnings_log_symbol ON earnings_log (symbol, report_date, id);
+CREATE INDEX IF NOT EXISTS earnings_report_date ON earnings (report_date, symbol);
 """
 # Newest quote per symbol (ties on ts: the smaller source name, as `last_quote` always chose). Plain SQL for both backends.
 LATEST_QUOTE_FILL = (
@@ -129,8 +130,10 @@ QUOTE_FIELDS = ("symbol", "ts", "source", "price", "bid", "ask", "volume", "prev
 
 TABLES = ("bars", "quotes", "source_health", "settings", "settings_history", "bars_log", "adjustment_events", "levels",
           "lists", "list_members", "lists_history", "outbox", "sink_state", "adhoc_symbols", "earnings", "earnings_log")
-EARNINGS_COLUMNS = ("symbol", "report_date", "period_end", "timing", "currency", "estimate", "actual", "provider", "fetched_at")
-_EARNINGS_VALUES = ("period_end", "timing", "currency", "estimate", "actual")
+EARNINGS_COLUMNS = ("symbol", "report_date", "period_end", "timing", "currency", "estimate", "actual",
+                    "market_cap", "num_estimates", "provider", "fetched_at")
+_EARNINGS_VALUES = ("period_end", "timing", "currency", "estimate", "actual", "market_cap", "num_estimates")
+_ENRICHMENT_VALUES = ("market_cap", "num_estimates")
 
 
 def _table(name: str) -> str:
@@ -185,6 +188,13 @@ class MarketStore:
         had_log = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bars_log'").fetchone()
         had_latest = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='latest_quote'").fetchone()
         self.db.executescript(SCHEMA)
+        for tbl in ("earnings", "earnings_log"):
+            cols = {r["name"] for r in self.db.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            with self.db:
+                if "market_cap" not in cols:
+                    self.db.execute(f"ALTER TABLE {tbl} ADD COLUMN market_cap REAL")
+                if "num_estimates" not in cols:
+                    self.db.execute(f"ALTER TABLE {tbl} ADD COLUMN num_estimates INTEGER")
         if not had_latest:               # migration: an older file has quotes but no latest_quote table yet
             with self.db:
                 self.db.execute(LATEST_QUOTE_FILL)
@@ -663,42 +673,147 @@ class MarketStore:
         return counts
 
     # earnings calendar (earnings.py) ----------------------------------------------------------------------------
-    def earnings_write(self, rows, provider: str) -> dict:
-        """Store calendar rows ({symbol, report_date, period_end, timing, currency, estimate, actual}) in one transaction.
-        A new (symbol, report_date) is inserted, a changed one updated, an unchanged one only gets a new fetched_at; each new
-        or changed version is appended to `earnings_log`. A stored row with the same symbol and period_end but another
-        report_date (the company moved the date) that this batch does not also contain is deleted and logged as 'moved', unless
-        it already has an `actual` (that report happened: a second report of the same period is never dropped). Returns the counts {new, revised, unchanged, moved}."""
+    @staticmethod
+    def _merged_earnings_values(r: dict, old) -> tuple:
+        """Values for `_EARNINGS_VALUES`: when an existing row is re-collected (for example Nasdaq enriching Alpha Vantage),
+        preserve previously stored non-null metadata whenever the incoming row has None (or 'unknown' timing)."""
+        if old is None:
+            return (
+                r.get("period_end"),
+                r.get("timing") or "unknown",
+                r.get("currency"),
+                r.get("estimate"),
+                r.get("actual"),
+                r.get("market_cap"),
+                r.get("num_estimates"),
+            )
+        timing = r.get("timing") or "unknown"
+        if timing == "unknown" and old["timing"]:
+            timing = old["timing"]
+        return (
+            r.get("period_end") if r.get("period_end") is not None else old["period_end"],
+            timing,
+            r.get("currency") if r.get("currency") is not None else old["currency"],
+            r.get("estimate") if r.get("estimate") is not None else old["estimate"],
+            r.get("actual") if r.get("actual") is not None else old["actual"],
+            r.get("market_cap") if r.get("market_cap") is not None else old["market_cap"],
+            r.get("num_estimates") if r.get("num_estimates") is not None else old["num_estimates"],
+        )
+
+    def earnings_write(self, rows, provider: str, *, enrich_only: bool = False) -> dict:
+        """Store calendar rows ({symbol, report_date, period_end, timing, currency, estimate, actual[, market_cap, num_estimates]})
+        in one transaction. A new (symbol, report_date) is inserted, a changed one updated, an unchanged one only gets a new
+        fetched_at; each new or changed version is appended to `earnings_log`. Non-null metadata stored earlier is preserved
+        when an incoming field is null. A stored row with the same symbol and period_end but another report_date (the company
+        moved the date) that this batch does not also contain is deleted and logged as 'moved', unless it already has an
+        `actual` (that report happened: a second report of the same period is never dropped); its market_cap and
+        num_estimates pass to the new row. `enrich_only` (a provider that is not the source of dates): where another provider
+        holds the row (same date, else same period_end) only market_cap, num_estimates and missing fields are written to it,
+        its date and provider stay; such a call moves or deletes only its own rows. Returns {new, revised, unchanged, moved}."""
         stamp = fmt_time(self.clock.now())
         counts = {"new": 0, "revised": 0, "unchanged": 0, "moved": 0}
         keys = {(r["symbol"], r["report_date"]) for r in rows}
-        cols = ", ".join(EARNINGS_COLUMNS)
-        log = f"INSERT INTO earnings_log ({cols}, event) VALUES ({','.join('?' * (len(EARNINGS_COLUMNS) + 1))})"
+        val_cols = ", ".join(_EARNINGS_VALUES)
         with self._lock, self.db:
             for r in rows:
-                vals = tuple(r[k] for k in _EARNINGS_VALUES)
-                old = self.db.execute("SELECT period_end, timing, currency, estimate, actual, provider FROM earnings"
-                                      " WHERE symbol=? AND report_date=?", (r["symbol"], r["report_date"])).fetchone()
-                event = "new" if old is None else None if (tuple(old)[:5] == vals and old["provider"] == provider) else "revised"
-                full = (r["symbol"], r["report_date"], *vals, provider, stamp)
-                self.db.execute(
-                    f"INSERT INTO earnings ({cols}) VALUES ({','.join('?' * len(EARNINGS_COLUMNS))})"
-                    " ON CONFLICT (symbol, report_date) DO UPDATE SET period_end=excluded.period_end, timing=excluded.timing,"
-                    " currency=excluded.currency, estimate=excluded.estimate, actual=excluded.actual,"
-                    " provider=excluded.provider, fetched_at=excluded.fetched_at", full)
-                if event:
-                    self.db.execute(log, (*full, event))
-                counts[event or "unchanged"] += 1
-                if r["period_end"] is None:
+                if enrich_only and self._earnings_enrich(r, provider, stamp, counts):
                     continue
-                for o in self.db.execute(f"SELECT {cols} FROM earnings WHERE symbol=? AND period_end=? AND report_date<>? AND actual IS NULL",
-                                         (r["symbol"], r["period_end"], r["report_date"])).fetchall():
-                    if (o["symbol"], o["report_date"]) in keys:
-                        continue
-                    self.db.execute("DELETE FROM earnings WHERE symbol=? AND report_date=?", (o["symbol"], o["report_date"]))
-                    self.db.execute(log, (*tuple(o)[:-1], stamp, "moved"))
-                    counts["moved"] += 1
+                old = self.db.execute(
+                    f"SELECT {val_cols}, provider FROM earnings WHERE symbol=? AND report_date=?",
+                    (r["symbol"], r["report_date"]),
+                ).fetchone()
+                vals = self._merged_earnings_values(r, old)
+                moved = [o for o in self._earnings_same_period(r["symbol"], vals[0], r["report_date"])
+                         if (o["symbol"], o["report_date"]) not in keys and (not enrich_only or o["provider"] == provider)]
+                vals = self._carry_enrichment(vals, moved)
+                n_vals = len(_EARNINGS_VALUES)
+                event = (
+                    "new"
+                    if old is None
+                    else None
+                    if (tuple(old)[:n_vals] == vals and old["provider"] == provider)
+                    else "revised"
+                )
+                full = (r["symbol"], r["report_date"], *vals, provider, stamp)
+                self._earnings_upsert(full)
+                if event:
+                    self._earnings_log(full, event)
+                counts[event or "unchanged"] += 1
+                for o in moved:
+                    self._earnings_drop(o, stamp, counts)
         return counts
+
+    def _earnings_enrich(self, r: dict, provider: str, stamp: str, counts: dict) -> bool:
+        """Write `r` onto the row another provider holds for this report (False when there is none)."""
+        cols = ", ".join(EARNINGS_COLUMNS)
+        target = self.db.execute(f"SELECT {cols} FROM earnings WHERE symbol=? AND report_date=? AND provider<>?",
+                                 (r["symbol"], r["report_date"], provider)).fetchone()
+        if target is None and r.get("period_end") is not None:
+            others = self.db.execute(f"SELECT {cols} FROM earnings WHERE symbol=? AND period_end=? AND provider<>?",
+                                     (r["symbol"], r["period_end"], provider)).fetchall()
+            day = date.fromisoformat(r["report_date"])
+            target = min(others, key=lambda o: abs((date.fromisoformat(o["report_date"]) - day).days), default=None)
+        if target is None:
+            return False
+        vals = []
+        for k in _EARNINGS_VALUES:
+            new, cur = r.get(k), target[k]
+            if k in _ENRICHMENT_VALUES:                      # only this kind of source reports them: the newest wins
+                vals.append(new if new is not None else cur)
+            elif k == "timing":
+                vals.append(new if cur in (None, "unknown") and new else cur or "unknown")
+            else:
+                vals.append(cur if cur is not None else new)
+        if tuple(vals) == tuple(target[k] for k in _EARNINGS_VALUES):
+            counts["unchanged"] += 1
+        else:
+            full = (r["symbol"], target["report_date"], *vals, target["provider"], stamp)
+            self._earnings_upsert(full)
+            self._earnings_log(full, "revised")
+            counts["revised"] += 1
+        # an earlier row of this source for the same report would show a second date: drop it
+        own = [o for o in self._earnings_same_period(r["symbol"], r.get("period_end"), target["report_date"])
+               if o["provider"] == provider]
+        for o in own:
+            self._earnings_drop(o, stamp, counts)
+        return True
+
+    def _earnings_same_period(self, symbol: str, period_end, report_date: str) -> list:
+        """Unreported rows of the same fiscal period under another report date."""
+        if period_end is None:
+            return []
+        return self.db.execute(
+            f"SELECT {', '.join(EARNINGS_COLUMNS)} FROM earnings"
+            " WHERE symbol=? AND period_end=? AND report_date<>? AND actual IS NULL",
+            (symbol, period_end, report_date),
+        ).fetchall()
+
+    @staticmethod
+    def _carry_enrichment(vals: tuple, moved: list) -> tuple:
+        out = list(vals)
+        for k in _ENRICHMENT_VALUES:
+            i = _EARNINGS_VALUES.index(k)
+            if out[i] is None:
+                out[i] = next((o[k] for o in moved if o[k] is not None), None)
+        return tuple(out)
+
+    def _earnings_upsert(self, full: tuple) -> None:
+        sets = ", ".join(f"{c}=excluded.{c}" for c in EARNINGS_COLUMNS[2:])
+        self.db.execute(
+            f"INSERT INTO earnings ({', '.join(EARNINGS_COLUMNS)}) VALUES ({','.join('?' * len(EARNINGS_COLUMNS))})"
+            f" ON CONFLICT (symbol, report_date) DO UPDATE SET {sets}",
+            full,
+        )
+
+    def _earnings_log(self, full: tuple, event: str) -> None:
+        self.db.execute(f"INSERT INTO earnings_log ({', '.join(EARNINGS_COLUMNS)}, event)"
+                        f" VALUES ({','.join('?' * (len(EARNINGS_COLUMNS) + 1))})", (*full, event))
+
+    def _earnings_drop(self, old, stamp: str, counts: dict) -> None:
+        """Delete a stored row whose report moved, keeping its last values in the log."""
+        self.db.execute("DELETE FROM earnings WHERE symbol=? AND report_date=?", (old["symbol"], old["report_date"]))
+        self._earnings_log((*tuple(old)[:-1], stamp), "moved")
+        counts["moved"] += 1
 
     def read_earnings(self, symbol: str, start: str | None = None, end: str | None = None,
                       limit: int | None = None) -> list[dict]:
@@ -711,6 +826,27 @@ class MarketStore:
             args.append(int(limit))
         with self._lock:
             return [dict(r) for r in self.db.execute(sql, args).fetchall()]
+
+    def read_earnings_calendar(self, start: str, end: str, limit: int | None = None) -> list[dict]:
+        """All stored calendar rows with `start <= report_date <= end`, ordered by `(report_date, symbol)`."""
+        sql = (
+            f"SELECT {', '.join(EARNINGS_COLUMNS)} FROM earnings"
+            " WHERE report_date>=? AND report_date<=? ORDER BY report_date, symbol"
+        )
+        args: list = [start, end]
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(int(limit))
+        with self._lock:
+            return [dict(r) for r in self.db.execute(sql, args).fetchall()]
+
+    def earnings_calendar_providers(self, start: str, end: str) -> list[str]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT DISTINCT provider FROM earnings WHERE report_date>=? AND report_date<=?",
+                (start, end),
+            ).fetchall()
+        return sorted(r["provider"] for r in rows)
 
     def earnings_next(self, symbol: str, day: str) -> str | None:
         """The first stored report_date on or after `day` (YYYY-MM-DD), else None."""

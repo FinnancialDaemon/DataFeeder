@@ -256,8 +256,20 @@ stored earnings at all is **404** `not_found`. At most 400 items (a 367-day wind
 `after_market` or `unknown`. `estimate`, `actual`, `period_end` and `currency` may be `null`. `next_report_date` is the first stored
 `report_date` on or after today in the market clock's time zone, independent of the window, or `null`. Only what the person
 collected is stored: an empty `items` is not proof that no report falls in the window; check `fetched_at` (dates can move: a
-re-fetch replaces a re-dated report). `quality` is that of the providers that wrote the rows (`official` for `eodhd`).
+re-fetch replaces a re-dated report). `quality` is that of the providers that wrote the rows (`official` for `eodhd` and `alphavantage`, `unofficial` for `nasdaq`).
 **The EODHD earnings-calendar format is unverified** against the real API from this repo (tolerant parser; see `docs/datafeeder.md`).
+
+### GET /v1/earnings/calendar
+
+All stored earnings calendar rows across all symbols for `from..to` (both required, `YYYY-MM-DD`, `to` at most `from` + 93 days; optional `limit` 1-5000, default 5000), ordered by `(report_date, symbol)`. Used by the Stage-1 earnings calendar filter. `truncated` is true when the window holds more rows than `limit` (the latest dates are the ones left out).
+
+```json
+{"as_of": "...", "provider": "datafeeder", "quality": "unofficial",
+ "from": "2026-11-25", "to": "2026-12-16", "providers": ["alphavantage"], "count": 1, "truncated": false,
+ "items": [{"symbol": "AAPL", "report_date": "2026-12-03", "period_end": "2026-10-31", "timing": "after_market",
+            "estimate": 2.35, "actual": null, "currency": "USD", "market_cap": 3400000000000.0, "num_estimates": 18,
+            "provider": "alphavantage", "fetched_at": "2026-11-25T12:00:00.000000Z"}]}
+```
 
 ### GET /v1/levels
 

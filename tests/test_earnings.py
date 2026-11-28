@@ -600,3 +600,404 @@ def test_cli_show_refuses_a_reversed_window(inst):
     code, text = cli(inst, "earnings", "show", "AAPL", "--from",
                      "2026-03-31", "--to", "2026-01-01")
     assert code == 2 and "error" in text
+
+
+# ---- AlphaVantageProvider, NasdaqProvider, enrichment merge & calendar API -
+AV_SECRET = "av_SECRET_9876543210"
+AV_CSV = (
+    "symbol,name,reportDate,fiscalDateEnding,estimate,currency,timeOfTheDay\n"
+    "AAPL,Apple Inc,2026-01-29,2025-12-31,2.35,USD,after-hours\n"
+    "MSFT,Microsoft Corp,2026-01-28,2025-12-31,3.12,USD,after-market\n"
+    "BRK-B,Berkshire,2026-02-28,2025-12-31,4.10,USD,pre-market\n"
+    "_VIX,VIX Index,2026-01-15,2025-12-31,0,USD,\n"
+    "OUT,Outside Window,2026-06-01,2026-03-31,1.00,USD,\n"
+    "BAD,Bad Date,29/01/2026,2025-12-31,1.00,USD,\n"
+)
+
+NASDAQ_DAY_JSON = {
+    "data": {
+        "asOf": "Wed, Jan 29, 2026",
+        "rows": [
+            {
+                "symbol": "AAPL",
+                "name": "Apple Inc.",
+                "time": "time-after-hours",
+                "epsForecast": "$2.40",
+                "noOfEsts": "18",
+                "marketCap": "$3,450,000,000,000",
+                "fiscalQuarterEnding": "Dec/2025",
+            },
+            {
+                "symbol": "SMCI",
+                "name": "Super Micro",
+                "time": "time-pre-market",
+                "epsForecast": "($0.15)",
+                "noOfEsts": 7,
+                "marketCap": "$12.5B",
+                "fiscalQuarterEnding": "Nov/2026",
+            },
+            {
+                "symbol": "TINY",
+                "name": "Tiny Co",
+                "time": "time-not-supplied",
+                "epsForecast": "N/A",
+                "noOfEsts": "N/A",
+                "marketCap": "$450M",
+                "fiscalQuarterEnding": "Feb/2024",
+            },
+            {
+                "symbol": "_VIX",
+                "name": "Index",
+                "time": "time-not-supplied",
+                "epsForecast": "N/A",
+                "noOfEsts": "0",
+                "marketCap": "N/A",
+                "fiscalQuarterEnding": "Dec/2025",
+            },
+        ],
+    }
+}
+
+
+@pytest.fixture
+def av_tok(tmp_path):
+    p = tmp_path / "secrets" / "alphavantage.token"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(AV_SECRET + "\n")
+    os.chmod(p, 0o600)
+    return p
+
+
+def test_alphavantage_token_and_request_never_leak_secret(av_tok, tmp_path):
+    from datafeeder.providers import AlphaVantageProvider, read_alphavantage_token
+
+    missing = tmp_path / "secrets" / "missing.token"
+    with pytest.raises(FeedError, match="missing.token"):
+        read_alphavantage_token(missing)
+
+    open_tok = tmp_path / "secrets" / "open_av.token"
+    open_tok.write_text(AV_SECRET + "\n")
+    os.chmod(open_tok, 0o644)
+    with pytest.raises(FeedError, match="chmod 600") as exc:
+        read_alphavantage_token(open_tok)
+    assert AV_SECRET not in str(exc.value)
+
+    p = AlphaVantageProvider(token_file=av_tok)
+    req = p.earnings_calendar_request("2026-01-01", "2026-03-31")
+    assert req.url == "https://www.alphavantage.co/query"
+    assert req.params == {"function": "EARNINGS_CALENDAR", "horizon": "3month"}
+    assert req.secret_params == {"apikey": AV_SECRET}
+    assert AV_SECRET not in repr(req) and AV_SECRET not in req.url
+    for fn in (p.bars_request, p.parse_bars, p.quote_request, p.parse_quote):
+        with pytest.raises(FeedError, match="earnings calendar only"):
+            fn("AAPL")
+
+
+def test_alphavantage_csv_parsing_and_timing_mapping(av_tok):
+    from datafeeder.providers import AlphaVantageProvider, earnings_timing
+
+    assert earnings_timing("after-close") == "after_market"
+    assert earnings_timing("after-hours") == "after_market"
+    assert earnings_timing("pre-market") == "before_market"
+    assert earnings_timing("before-open") == "before_market"
+    assert earnings_timing("time-after-hours") == "after_market"
+    assert earnings_timing("time-pre-market") == "before_market"
+    assert earnings_timing("time-not-supplied") == "unknown"
+
+    p = AlphaVantageProvider(token_file=av_tok)
+    rows_all, skipped_all = p.parse_earnings("\ufeff" + AV_CSV, None)
+    assert skipped_all == 2  # _VIX and BAD
+    by_sym = {r["symbol"]: r for r in rows_all}
+    assert set(by_sym) == {"AAPL", "MSFT", "BRK-B", "OUT"}
+    assert by_sym["AAPL"] == {
+        "symbol": "AAPL",
+        "report_date": "2026-01-29",
+        "period_end": "2025-12-31",
+        "timing": "after_market",
+        "currency": "USD",
+        "estimate": 2.35,
+        "actual": None,
+        "market_cap": None,
+        "num_estimates": None,
+    }
+    assert by_sym["BRK-B"]["timing"] == "before_market"
+
+    codes = p.earnings_codes(["AAPL", "BRK.B"])
+    rows_sub, skipped_sub = p.parse_earnings(AV_CSV, codes)
+    assert [r["symbol"] for r in rows_sub] == ["AAPL", "BRK.B"]
+    assert skipped_sub == 4
+
+    for bad_csv in ("", '{"Note": "rate limit"}', "<html>", "col1,col2\n1,2"):
+        with pytest.raises(FeedError, match="unreadable alphavantage"):
+            p.parse_earnings(bad_csv, None)
+
+
+@respx.mock
+def test_alphavantage_collect_and_collect_calendar_and_error_scrubbing(
+    store, av_tok, clock, inst,
+):
+    from datafeeder.providers import AlphaVantageProvider
+
+    p = AlphaVantageProvider(token_file=av_tok)
+    respx.get("https://www.alphavantage.co/query").respond(200, text=AV_CSV)
+    f = HttpFetcher(["www.alphavantage.co"], sleep=lambda s: None)
+
+    r1 = earnings.collect(
+        ["AAPL", "BRK.B"], store, p, f, clock, "2026-01-01", "2026-03-31",
+    )
+    assert r1["requests"] == 1 and r1["new"] == 2 and r1["errors"] == []
+    assert r1["symbols_with_rows"] == ["AAPL", "BRK.B"]
+
+    r2 = earnings.collect_calendar(
+        store, p, f, clock, "2026-01-01", "2026-03-31",
+    )
+    assert r2["requests"] == 1 and r2["new"] == 2  # MSFT + BRK-B
+    assert r2["unchanged"] == 1  # AAPL
+    assert r2["symbols_count"] == 3
+    assert store.read_earnings("OUT") == []
+
+    # HTTP error never leaks the token
+    respx.get("https://www.alphavantage.co/query").respond(500, text="err")
+    r_err = earnings.collect_calendar(
+        store, p, f, clock, "2026-01-01", "2026-03-31",
+    )
+    assert r_err["errors"] and AV_SECRET not in " ".join(r_err["errors"])
+
+    # CLI: datafeeder earnings collect --all --provider alphavantage
+    av_file = inst.secrets_dir / "alphavantage.token"
+    av_file.write_text(AV_SECRET + "\n")
+    os.chmod(av_file, 0o600)
+    providers.set_secrets_dir(inst.secrets_dir)
+    respx.get("https://www.alphavantage.co/query").respond(200, text=AV_CSV)
+    code, text = cli(
+        inst, "earnings", "collect", "--all", "--provider", "alphavantage",
+        "--from", "2026-01-01", "--to", "2026-03-31", "--json", fetcher=f,
+    )
+    assert code == 0 and AV_SECRET not in text
+    rep = json.loads(text)
+    assert rep["provider"] == "alphavantage" and rep["symbols_count"] == 3
+
+
+def test_nasdaq_parsing_helpers_and_response():
+    from datafeeder.providers import (
+        NasdaqProvider,
+        parse_eps_forecast,
+        parse_fiscal_period_end,
+        parse_market_cap,
+    )
+
+    assert parse_market_cap("$1,234,567,890") == 1234567890.0
+    assert parse_market_cap("$12.5B") == 12.5e9
+    assert parse_market_cap("$450M") == 450e6
+    assert parse_market_cap("$2.5T") == 2.5e12
+    assert parse_market_cap("$800K") == 800e3
+    assert parse_market_cap("N/A") is None
+    assert parse_market_cap("0") is None
+    assert parse_market_cap(-5) is None
+
+    assert parse_eps_forecast("$2.40") == 2.40
+    assert parse_eps_forecast("($0.15)") == -0.15
+    assert parse_eps_forecast("-$0.15") == -0.15
+    assert parse_eps_forecast("N/A") is None
+    assert parse_eps_forecast("--") is None
+
+    assert parse_fiscal_period_end("Dec/2025") == "2025-12-31"
+    assert parse_fiscal_period_end("Nov/2026") == "2026-11-30"
+    assert parse_fiscal_period_end("Feb/2024") == "2024-02-29"
+    assert parse_fiscal_period_end("2025-09-30") == "2025-09-30"
+    assert parse_fiscal_period_end("bad") is None
+
+    p = NasdaqProvider()
+    req = p.earnings_day_request("2026-01-29")
+    assert req.url == "https://api.nasdaq.com/api/calendar/earnings"
+    assert req.params == {"date": "2026-01-29"}
+    rows, skipped = p.parse_earnings(json.dumps(NASDAQ_DAY_JSON), None)
+    assert skipped == 1  # _VIX skipped
+    by_sym = {r["symbol"]: r for r in rows}
+    assert by_sym["AAPL"] == {
+        "symbol": "AAPL",
+        "report_date": "2026-01-29",
+        "period_end": "2025-12-31",
+        "timing": "after_market",
+        "currency": "USD",
+        "estimate": 2.40,
+        "actual": None,
+        "market_cap": 3450000000000.0,
+        "num_estimates": 18,
+    }
+    assert by_sym["SMCI"]["estimate"] == -0.15
+    assert by_sym["SMCI"]["market_cap"] == 12.5e9
+    assert by_sym["SMCI"]["num_estimates"] == 7
+    assert by_sym["SMCI"]["period_end"] == "2026-11-30"
+    assert by_sym["SMCI"]["timing"] == "before_market"
+    assert by_sym["TINY"]["estimate"] is None
+    assert by_sym["TINY"]["num_estimates"] is None
+    assert by_sym["TINY"]["market_cap"] == 450e6
+    assert by_sym["TINY"]["period_end"] == "2024-02-29"
+    assert by_sym["TINY"]["timing"] == "unknown"
+
+    # Null rows when data.asOf is present means empty day, not error
+    empty_day = {"data": {"asOf": "Sun, Jan 25, 2026", "rows": None}}
+    assert p.parse_earnings(json.dumps(empty_day), None,
+                            report_date="2026-01-25") == ([], 0)
+    with pytest.raises(FeedError, match="unreadable nasdaq"):
+        p.parse_earnings('{"data": {}}', None, report_date="2026-01-25")
+
+
+@respx.mock
+def test_nasdaq_collect_calendar_and_cli(store, clock, inst):
+    from datafeeder.providers import NasdaqProvider
+
+    def handler(request):
+        d = request.url.params.get("date")
+        if d == "2026-01-29":
+            return httpx.Response(200, json=NASDAQ_DAY_JSON)
+        return httpx.Response(200, json={"data": {"asOf": d, "rows": []}})
+
+    respx.get("https://api.nasdaq.com/api/calendar/earnings").mock(
+        side_effect=handler,
+    )
+    f = HttpFetcher(["api.nasdaq.com"], sleep=lambda s: None)
+    p = NasdaqProvider()
+    res = earnings.collect_calendar(
+        store, p, f, clock, "2026-01-28", "2026-01-29",
+    )
+    assert res["requests"] == 2 and res["new"] == 3 and res["errors"] == []
+    assert res["symbols_count"] == 3
+
+    code, text = cli(
+        inst, "earnings", "collect", "--all", "--provider", "nasdaq",
+        "--from", "2026-01-28", "--to", "2026-01-29", "--json", fetcher=f,
+    )
+    assert code == 0
+    rep = json.loads(text)
+    assert rep["provider"] == "nasdaq" and rep["new"] == 3
+    code2, text2 = cli(
+        inst, "earnings", "collect", "--all", "--provider", "nasdaq",
+        "--from", "2026-01-28", "--to", "2026-01-29", "--json", fetcher=f,
+    )
+    assert code2 == 0 and json.loads(text2)["unchanged"] == 3
+
+
+def test_enrichment_merge_between_alphavantage_and_nasdaq(store, clock):
+    # First collect from Alpha Vantage (has timing, estimate, period_end,
+    # currency, but market_cap=None and num_estimates=None)
+    av_row = {
+        "symbol": "AAPL",
+        "report_date": "2026-01-29",
+        "period_end": "2025-12-31",
+        "timing": "after_market",
+        "currency": "USD",
+        "estimate": 2.35,
+        "actual": None,
+        "market_cap": None,
+        "num_estimates": None,
+    }
+    assert store.earnings_write([av_row], "alphavantage")["new"] == 1
+
+    # Enrich with Nasdaq (adds market_cap & num_estimates, even if timing is
+    # unknown or period_end is None)
+    nq_row = {
+        "symbol": "AAPL",
+        "report_date": "2026-01-29",
+        "period_end": None,
+        "timing": "unknown",
+        "currency": None,
+        "estimate": None,
+        "actual": None,
+        "market_cap": 3.45e12,
+        "num_estimates": 18,
+    }
+    assert store.earnings_write([nq_row], "nasdaq")["revised"] == 1
+    row1 = store.read_earnings("AAPL")[0]
+    assert row1["market_cap"] == 3.45e12
+    assert row1["num_estimates"] == 18
+    assert row1["estimate"] == 2.35
+    assert row1["period_end"] == "2025-12-31"
+    assert row1["timing"] == "after_market"
+    assert row1["currency"] == "USD"
+    assert row1["provider"] == "nasdaq"
+
+    # Re-collecting Alpha Vantage (where market_cap and num_estimates are None)
+    # must NOT wipe the enriched market_cap or num_estimates back to None!
+    assert store.earnings_write([av_row], "alphavantage")["revised"] == 1
+    row2 = store.read_earnings("AAPL")[0]
+    assert row2["market_cap"] == 3.45e12
+    assert row2["num_estimates"] == 18
+    assert row2["estimate"] == 2.35
+    assert row2["period_end"] == "2025-12-31"
+    assert row2["timing"] == "after_market"
+    assert row2["provider"] == "alphavantage"
+
+
+def test_api_and_cli_earnings_calendar_endpoint(app, store, inst):
+    store.earnings_write([
+        {
+            "symbol": "NVDA",
+            "report_date": "2026-02-18",
+            "period_end": "2026-01-31",
+            "timing": "after_market",
+            "currency": "USD",
+            "estimate": 0.85,
+            "actual": None,
+            "market_cap": 3.1e12,
+            "num_estimates": 24,
+        },
+    ], "nasdaq")
+
+    r = app.handle(
+        "GET", "/v1/earnings/calendar?from=2026-01-01&to=2026-03-01", app.hdr,
+    )
+    assert r.status == 200, r.body
+    b = r.body
+    assert b["from"] == "2026-01-01" and b["to"] == "2026-03-01"
+    assert b["count"] == 2
+    assert set(b["providers"]) == {"eodhd", "nasdaq"}
+    assert b["quality"] == "unofficial"  # worst of official + unofficial
+    assert [i["symbol"] for i in b["items"]] == ["AAPL", "NVDA"]
+    assert all(
+        set(i) == set(df_api.EARNINGS_CALENDAR_FIELDS) for i in b["items"]
+    )
+    nvda = b["items"][1]
+    assert nvda["market_cap"] == 3.1e12 and nvda["num_estimates"] == 24
+
+    # limit parameter
+    r_lim = app.handle(
+        "GET", "/v1/earnings/calendar?from=2026-01-01&to=2026-03-01&limit=1",
+        app.hdr,
+    )
+    assert r_lim.status == 200 and r_lim.body["count"] == 1
+
+    # Validation errors: missing from/to, from > to, > 93 days range, bad limit
+    for bad_q in (
+        "from=2026-01-01",
+        "to=2026-01-15",
+        "from=2026-02-01&to=2026-01-01",
+        "from=2026-01-01&to=2026-04-05",  # 94 days > 93
+        "from=2026-01-01&to=2026-02-01&limit=0",
+        "from=2026-01-01&to=2026-02-01&limit=5001",
+        "from=2026-01-01&to=2026-02-01&extra=1",
+    ):
+        resp = app.handle("GET", f"/v1/earnings/calendar?{bad_q}", app.hdr)
+        assert resp.status == 422, (bad_q, resp.body)
+
+    # Auth and method checks
+    path = "/v1/earnings/calendar?from=2026-01-01&to=2026-02-01"
+    assert app.handle("GET", path, {}).status == 401
+    assert app.handle("POST", path, app.hdr, b"{}").status == 405
+
+    # CLI: datafeeder earnings calendar --from ... --to ... --json
+    cli(inst, "earnings", "collect", "AAPL", *WINDOW, fetcher=Fetcher())
+    c_cal, t_cal = cli(
+        inst, "earnings", "calendar", "--from", "2026-01-01",
+        "--to", "2026-03-01", "--json",
+    )
+    assert c_cal == 0
+    cal_data = json.loads(t_cal)
+    assert cal_data["count"] == 1
+    assert cal_data["items"][0]["symbol"] == "AAPL"
+    assert cli(
+        inst, "earnings", "calendar", "--from", "2026-01-01",
+        "--to", "2026-03-01", "--limit", "0",
+    )[0] == 2
+

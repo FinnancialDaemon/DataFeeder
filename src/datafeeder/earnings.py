@@ -12,7 +12,7 @@ parser is tolerant, see `EodhdProvider.parse_earnings`). Rows are stored by
 `earnings_log`). One failing symbol or batch never stops the others.
 """
 import re
-from datetime import date
+from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
 from datafeeder import lists, market
@@ -21,6 +21,9 @@ from datafeeder.lookup import _clean
 BATCH = 50          # symbols per calendar request (keeps the URL short)
 ITEM_FIELDS = ("report_date", "period_end", "timing", "estimate", "actual",
                "currency", "fetched_at")
+CALENDAR_FIELDS = ("symbol", "report_date", "period_end", "timing",
+                   "estimate", "actual", "currency", "market_cap",
+                   "num_estimates", "provider", "fetched_at")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 
 
@@ -52,6 +55,28 @@ def item(row: dict) -> dict:
     return {k: row[k] for k in ITEM_FIELDS}
 
 
+def calendar_item(row: dict) -> dict:
+    """A stored row as the calendar API and CLI show it."""
+    return {k: row.get(k) for k in CALENDAR_FIELDS}
+
+
+def _iter_days(start: str, end: str) -> list[str]:
+    d, stop = date.fromisoformat(start), date.fromisoformat(end)
+    days = []
+    while d <= stop:
+        days.append(d.isoformat())
+        d += timedelta(days=1)
+    return days
+
+
+def _writer(store, provider):
+    """`earnings_write` for this provider: one marked `calendar_enrich_only`
+    never moves or overwrites what another provider stored."""
+    enrich = bool(getattr(provider, "calendar_enrich_only", False))
+    return lambda rows: store.earnings_write(rows, provider.name,
+                                             enrich_only=enrich)
+
+
 def collect(symbols, store, provider, fetcher, clock, start: str,
             end: str) -> dict:
     """Fetch the calendar of `symbols` for start..end (inclusive dates, both
@@ -75,27 +100,121 @@ def collect(symbols, store, provider, fetcher, clock, start: str,
             good.append(sym)
         except Exception as e:      # isolated: the others still run
             res["errors"].append(f"{sym}: {_clean(e, provider.name)}")
+    if not good:
+        return res
+    write = _writer(store, provider)
     seen, asked = set(), []
-    for i in range(0, len(good), BATCH):
-        batch = good[i:i + BATCH]
+    if getattr(provider, "single_calendar_request", False):
         try:
-            codes = provider.earnings_codes(batch)
-            request = provider.earnings_request(batch, start, end)
+            codes = provider.earnings_codes(good)
+            request = provider.earnings_request(good, start, end)
             res["requests"] += 1
             text = fetcher.fetch(request).text
             rows, skipped = provider.parse_earnings(text, codes)
-        except Exception as e:      # one batch failing never stops the rest
-            res["errors"].append(f"{','.join(batch)}: "
+            asked = list(good)
+            inside = [r for r in rows if start <= r["report_date"] <= end]
+            res["skipped"] += skipped + len(rows) - len(inside)
+            counts = write(inside)
+            for k, v in counts.items():
+                res[k] += v
+            seen.update(r["symbol"] for r in inside)
+        except Exception as e:
+            res["errors"].append(f"{','.join(good)}: "
                                  f"{_clean(e, provider.name)}")
-            continue
-        asked += batch
-        inside = [r for r in rows if start <= r["report_date"] <= end]
-        res["skipped"] += skipped + len(rows) - len(inside)
-        rows = inside               # only the window asked for is stored
-        counts = store.earnings_write(rows, provider.name)
-        for k, v in counts.items():
-            res[k] += v
-        seen.update(r["symbol"] for r in rows)
+    elif getattr(provider, "earnings_by_day", False):
+        codes = provider.earnings_codes(good)
+        all_rows = []
+        any_ok = False
+        for day in _iter_days(start, end):
+            try:
+                request = provider.earnings_day_request(day)
+                res["requests"] += 1
+                text = fetcher.fetch(request).text
+                rows, skipped = provider.parse_earnings(
+                    text, codes, report_date=day)
+                any_ok = True
+            except Exception as e:
+                res["errors"].append(f"{day}: {_clean(e, provider.name)}")
+                continue
+            inside = [r for r in rows if start <= r["report_date"] <= end]
+            res["skipped"] += skipped + len(rows) - len(inside)
+            all_rows.extend(inside)
+        if any_ok:
+            asked = list(good)
+            counts = write(all_rows)
+            for k, v in counts.items():
+                res[k] += v
+            seen.update(r["symbol"] for r in all_rows)
+    else:
+        for i in range(0, len(good), BATCH):
+            batch = good[i:i + BATCH]
+            try:
+                codes = provider.earnings_codes(batch)
+                request = provider.earnings_request(batch, start, end)
+                res["requests"] += 1
+                text = fetcher.fetch(request).text
+                rows, skipped = provider.parse_earnings(text, codes)
+            except Exception as e:      # one batch failing never stops rest
+                res["errors"].append(f"{','.join(batch)}: "
+                                     f"{_clean(e, provider.name)}")
+                continue
+            asked += batch
+            inside = [r for r in rows if start <= r["report_date"] <= end]
+            res["skipped"] += skipped + len(rows) - len(inside)
+            rows = inside               # only the window asked for is stored
+            counts = write(rows)
+            for k, v in counts.items():
+                res[k] += v
+            seen.update(r["symbol"] for r in rows)
     res["symbols_with_rows"] = [s for s in asked if s in seen]
     res["symbols_without_rows"] = [s for s in asked if s not in seen]
+    return res
+
+
+def collect_calendar(store, provider, fetcher, clock, start: str,
+                     end: str) -> dict:
+    """Fetch the full earnings calendar across all symbols for start..end
+    (`--all`) from a provider with `supports_calendar_earnings`
+    (`alphavantage` or `nasdaq`) and store it."""
+    start, end = check_day(start, "from"), check_day(end, "to")
+    if start > end:
+        raise ValueError("from is after to")
+    if not getattr(provider, "supports_calendar_earnings", False):
+        raise ValueError(
+            f"provider {provider.name} does not support full-calendar "
+            "earnings collection (--all)")
+    res = {"provider": provider.name, "from": start, "to": end,
+           "requests": 0, "new": 0, "revised": 0, "unchanged": 0,
+           "moved": 0, "skipped": 0, "symbols_count": 0, "errors": []}
+    all_rows = []
+    if getattr(provider, "earnings_by_day", False):
+        for day in _iter_days(start, end):
+            try:
+                request = provider.earnings_day_request(day)
+                res["requests"] += 1
+                text = fetcher.fetch(request).text
+                rows, skipped = provider.parse_earnings(
+                    text, None, report_date=day)
+            except Exception as e:
+                res["errors"].append(f"{day}: {_clean(e, provider.name)}")
+                continue
+            inside = [r for r in rows if start <= r["report_date"] <= end]
+            res["skipped"] += skipped + len(rows) - len(inside)
+            all_rows.extend(inside)
+    else:
+        try:
+            request = provider.earnings_calendar_request(start, end)
+            res["requests"] += 1
+            text = fetcher.fetch(request).text
+            rows, skipped = provider.parse_earnings(text, None)
+            inside = [r for r in rows if start <= r["report_date"] <= end]
+            res["skipped"] += skipped + len(rows) - len(inside)
+            all_rows.extend(inside)
+        except Exception as e:
+            res["errors"].append(f"{start}..{end}: {_clean(e, provider.name)}")
+    if all_rows:
+        counts = _writer(store, provider)(all_rows)
+        for k, v in counts.items():
+            res[k] += v
+    res["symbols_count"] = len({r["symbol"] for r in all_rows})
     return res

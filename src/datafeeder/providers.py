@@ -11,6 +11,9 @@ it in `ADAPTERS`; the store, collector, scheduler, API and CLI do not change.
 Bars are `{"ts", "open", "high", "low", "close", "volume"}` with `ts` the ISO date for daily bars. A quote is
 `{"ts", "source", "price", "bid", "ask", "volume", "prev_close"}`.
 """
+import calendar
+import csv
+import io
 import json
 import math
 import os
@@ -715,8 +718,23 @@ class EodhdProvider:
 
 
 _CURRENCY_RE = re.compile(r"^[A-Za-z]{3}\Z")
-_TIMING_WORDS = {"aftermarket": "after_market", "afterclose": "after_market", "amc": "after_market",
-                 "beforemarket": "before_market", "beforeopen": "before_market", "bmo": "before_market"}
+_TIMING_WORDS = {
+    "aftermarket": "after_market",
+    "afterclose": "after_market",
+    "afterhours": "after_market",
+    "postmarket": "after_market",
+    "timeafterhours": "after_market",
+    "amc": "after_market",
+    "beforemarket": "before_market",
+    "beforeopen": "before_market",
+    "premarket": "before_market",
+    "timepremarket": "before_market",
+    "bmo": "before_market",
+    "timenotsupplied": "unknown",
+}
+_MCAP_UNITS = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}
+_MCAP_RE = re.compile(r"^\$?\s*([+-]?\d+(?:\.\d+)?)\s*([KMBTkmbt])?\Z")
+_QUARTER_END_RE = re.compile(r"^([A-Za-z]{3})[/\s-]+(\d{4})\Z")
 
 
 def earnings_timing(value) -> str:
@@ -744,6 +762,313 @@ def _opt_num(value) -> float | None:
     return v if v is not None and math.isfinite(v) else None
 
 
+def _opt_int(value) -> int | None:
+    """A non-negative integer (or integer string); anything else None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        s = value.strip().replace(",", "")
+        if s.isascii() and s.isdecimal():
+            return int(s)
+    return None
+
+
+def parse_eps_forecast(value) -> float | None:
+    """Parse an EPS number or currency string like '$1.23', '($0.15)', '-$0.15' or 'N/A' into float | None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s or s.upper() in ("N/A", "NA", "-", "--", "NULL", "NONE"):
+        return None
+    neg = s.startswith("(") and s.endswith(")")
+    if neg:
+        s = s[1:-1].strip()
+    if s.startswith("-"):
+        neg = not neg
+        s = s[1:].strip()
+    elif s.startswith("+"):
+        s = s[1:].strip()
+    s = s.lstrip("$").strip().replace(",", "")
+    v = _opt_num(s)
+    if v is None:
+        return None
+    return -v if neg and v != 0 else v
+
+
+def parse_market_cap(value) -> float | None:
+    """Parse market cap like '$1,234,567,890', '$12.3B', '$450M', or numeric USD into a positive float | None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) and value > 0 else None
+    if not isinstance(value, str):
+        return None
+    s = value.strip().replace(",", "")
+    if not s or s.upper() in ("N/A", "NA", "-", "--", "NULL", "NONE"):
+        return None
+    m = _MCAP_RE.match(s)
+    if not m:
+        return None
+    v = _opt_num(m.group(1))
+    if v is None or v <= 0:
+        return None
+    unit = (m.group(2) or "").upper()
+    res = v * _MCAP_UNITS.get(unit, 1.0)
+    return res if math.isfinite(res) and res > 0 else None
+
+
+def parse_fiscal_period_end(value) -> str | None:
+    """Accept YYYY-MM-DD or Nasdaq's 'MMM/YYYY' (e.g. 'Nov/2026' -> '2026-11-30')."""
+    d = _opt_date(value)
+    if d is not None or not isinstance(value, str):
+        return d
+    m = _QUARTER_END_RE.match(value.strip())
+    if not m:
+        return None
+    mon = _MONTHS.get(m.group(1).lower())
+    year = int(m.group(2))
+    if mon is None or not 1900 <= year <= 9999:
+        return None
+    last_day = calendar.monthrange(year, mon)[1]
+    return f"{year:04d}-{mon:02d}-{last_day:02d}"
+
+
+def _stock_earnings_codes(provider_name: str, symbols) -> dict[str, list[str]]:
+    """Map stock symbols (both raw and dot-to-dash form) to the requested symbols; refuse indices and futures."""
+    from datafeeder import futures
+    codes: dict[str, list[str]] = {}
+    for raw in symbols:
+        if futures.parse(raw) is not None:
+            raise FeedError(f"{provider_name} serves stock earnings only, not the futures symbol {raw!r}")
+        sym = check_symbol(raw)
+        if sym.startswith("_"):
+            raise FeedError(f"{raw}: an index has no earnings calendar")
+        for key in (sym, sym.replace(".", "-")):
+            if sym not in codes.setdefault(key, []):
+                codes[key].append(sym)
+    return codes
+
+
+def _valid_calendar_symbol(raw: str) -> str | None:
+    """Return canonical stock symbol if valid for the store (not an index or futures), else None."""
+    from datafeeder import futures
+    s = (raw or "").strip().upper()
+    if not s or s.startswith("_") or futures.parse(s) is not None:
+        return None
+    try:
+        return check_symbol(s)
+    except FeedError:
+        return None
+
+
+# ---- Alpha Vantage: 3-month forward earnings calendar CSV (official API; key in `<home>/secrets/alphavantage.token`) ---------
+# Tested live 2026-11-25: GET https://www.alphavantage.co/query?function=EARNINGS_CALENDAR&horizon=3month&apikey=... returns the
+# full 3-month forward calendar across all symbols in ONE CSV response with header:
+# symbol,name,reportDate,fiscalDateEnding,estimate,currency[,timeOfTheDay].
+ALPHAVANTAGE_HOST = "www.alphavantage.co"
+ALPHAVANTAGE_URL = f"https://{ALPHAVANTAGE_HOST}/query"
+ALPHAVANTAGE_TOKEN_FILE = "alphavantage.token"
+
+
+def read_alphavantage_token(path=None) -> str:
+    return _read_secret_token("alphavantage", ALPHAVANTAGE_TOKEN_FILE, path)
+
+
+class AlphaVantageProvider:
+    """Forward earnings calendar from Alpha Vantage (CSV, one request for all symbols over a 3-month horizon)."""
+    name = "alphavantage"
+    quality = "official"
+    timeframes = ()
+    supports_earnings = True
+    supports_calendar_earnings = True
+    single_calendar_request = True
+
+    def __init__(self, token_file=None):
+        self._token_file = token_file
+
+    def bars_request(self, symbol: str, timeframe: str = "1d") -> Request:
+        raise FeedError("alphavantage serves the earnings calendar only here")
+
+    def parse_bars(self, text: str, since: str | None = None) -> list[dict]:
+        raise FeedError("alphavantage serves the earnings calendar only here")
+
+    def quote_request(self, symbol: str) -> Request:
+        raise FeedError("alphavantage serves the earnings calendar only here")
+
+    def parse_quote(self, text: str) -> dict:
+        raise FeedError("alphavantage serves the earnings calendar only here")
+
+    def earnings_codes(self, symbols) -> dict[str, list[str]]:
+        return _stock_earnings_codes(self.name, symbols)
+
+    def earnings_calendar_request(self, start: str, end: str) -> Request:
+        _eodhd_date(start)
+        _eodhd_date(end)
+        token = read_alphavantage_token(self._token_file)
+        return Request(ALPHAVANTAGE_URL, {"function": "EARNINGS_CALENDAR", "horizon": "3month"},
+                       secret_params={"apikey": token}, retry_rate_limit=False, max_bytes=LARGE_BYTES)
+
+    def earnings_request(self, symbols, start: str, end: str) -> Request:
+        self.earnings_codes(symbols)
+        return self.earnings_calendar_request(start, end)
+
+    def parse_earnings(self, text: str, codes: dict | None = None) -> tuple[list[dict], int]:
+        """Parse Alpha Vantage EARNINGS_CALENDAR CSV. When `codes` is None (`--all`), keep every valid stock symbol."""
+        if not isinstance(text, str):
+            raise FeedError("unreadable alphavantage earnings")
+        clean = text.lstrip("\ufeff").strip()
+        if not clean or clean.startswith("{") or clean.startswith("<"):
+            raise FeedError("unreadable alphavantage earnings (expected CSV with symbol,reportDate)")
+        reader = csv.DictReader(io.StringIO(clean))
+        fields = [f.strip() for f in (reader.fieldnames or ()) if isinstance(f, str)]
+        if "symbol" not in fields or "reportDate" not in fields:
+            raise FeedError("unreadable alphavantage earnings (expected CSV with symbol,reportDate)")
+        wanted = {str(k).upper(): v for k, v in codes.items()} if codes is not None else None
+        rows, skipped = [], 0
+        for item in reader:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            raw_sym = (item.get("symbol") or "").strip().upper()
+            if wanted is not None:
+                syms = wanted.get(raw_sym) or wanted.get(raw_sym.replace(".", "-"))
+            else:
+                valid = _valid_calendar_symbol(raw_sym)
+                syms = [valid] if valid else None
+            report = _opt_date((item.get("reportDate") or "").strip()) if syms else None
+            if not syms or report is None:
+                skipped += 1
+                continue
+            cur = (item.get("currency") or "").strip().upper()
+            period_end = _opt_date((item.get("fiscalDateEnding") or "").strip())
+            est = parse_eps_forecast(item.get("estimate"))
+            timing = earnings_timing(item.get("timeOfTheDay") or item.get("timing"))
+            for sym in syms:
+                rows.append({
+                    "symbol": sym,
+                    "report_date": report,
+                    "period_end": period_end,
+                    "timing": timing,
+                    "currency": cur if _CURRENCY_RE.match(cur) else None,
+                    "estimate": est,
+                    "actual": None,
+                    "market_cap": None,
+                    "num_estimates": None,
+                })
+        return rows, skipped
+
+
+# ---- Nasdaq: daily earnings calendar JSON with marketCap and noOfEsts (free, unofficial, no API key) -------------------------
+# Tested live 2026-11-25: GET https://api.nasdaq.com/api/calendar/earnings?date=YYYY-MM-DD returns JSON with `data.rows`:
+# [{symbol, name, time ('time-after-hours'|'time-pre-market'|'time-not-supplied'), epsForecast ('$1.23'|'($0.15)'),
+#   noOfEsts, marketCap ('$1,234,567,890'|'$12.3B'), fiscalQuarterEnding ('Nov/2026')}].
+NASDAQ_HOST = "api.nasdaq.com"
+NASDAQ_URL = f"https://{NASDAQ_HOST}/api/calendar/earnings"
+NASDAQ_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+}
+
+
+class NasdaqProvider:
+    """Daily earnings calendar from Nasdaq (includes market cap and analyst estimate count)."""
+    name = "nasdaq"
+    quality = "unofficial"
+    timeframes = ()
+    supports_earnings = True
+    supports_calendar_earnings = True
+    earnings_by_day = True
+    # Never the owner of a report date another provider stored: it only adds market cap, estimate count and missing fields.
+    calendar_enrich_only = True
+
+    def __init__(self):
+        self._last_day: str | None = None
+
+    def bars_request(self, symbol: str, timeframe: str = "1d") -> Request:
+        raise FeedError("nasdaq serves the earnings calendar only here")
+
+    def parse_bars(self, text: str, since: str | None = None) -> list[dict]:
+        raise FeedError("nasdaq serves the earnings calendar only here")
+
+    def quote_request(self, symbol: str) -> Request:
+        raise FeedError("nasdaq serves the earnings calendar only here")
+
+    def parse_quote(self, text: str) -> dict:
+        raise FeedError("nasdaq serves the earnings calendar only here")
+
+    def earnings_codes(self, symbols) -> dict[str, list[str]]:
+        return _stock_earnings_codes(self.name, symbols)
+
+    def earnings_day_request(self, day: str) -> Request:
+        d = _eodhd_date(day)
+        self._last_day = d
+        return Request(NASDAQ_URL, {"date": d}, headers=dict(NASDAQ_HEADERS), retry_rate_limit=False, max_bytes=LARGE_BYTES)
+
+    def earnings_request(self, symbols, start: str, end: str) -> Request:
+        self.earnings_codes(symbols)
+        _eodhd_date(end)
+        return self.earnings_day_request(start)
+
+    def parse_earnings(self, text: str, codes: dict | None = None, *,
+                       report_date: str | None = None) -> tuple[list[dict], int]:
+        """Parse Nasdaq calendar JSON for one date (`report_date` or the last requested day). `codes=None` keeps all valid symbols."""
+        payload = _json(text, "nasdaq earnings")
+        data = payload.get("data")
+        if isinstance(data, dict):
+            items = data.get("rows")
+            if items is None and ("rows" in data or "asOf" in data or "headers" in data):
+                items = []
+        else:
+            items = payload.get("rows")
+        if not isinstance(items, list):
+            raise FeedError("unreadable nasdaq earnings (no rows list in the answer)")
+        default_day = _opt_date(report_date) if report_date else self._last_day
+        wanted = {str(k).upper(): v for k, v in codes.items()} if codes is not None else None
+        rows, skipped = [], 0
+        for item in items:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            # Nasdaq writes class shares with a slash (BF/B); the store uses a dot
+            raw_sym = str(item.get("symbol") or "").strip().upper().replace("/", ".")
+            if wanted is not None:
+                syms = wanted.get(raw_sym) or wanted.get(raw_sym.replace(".", "-"))
+            else:
+                valid = _valid_calendar_symbol(raw_sym)
+                syms = [valid] if valid else None
+            report = _opt_date(item.get("report_date") or item.get("reportDate") or item.get("date")) or default_day
+            if not syms or report is None:
+                skipped += 1
+                continue
+            period_end = parse_fiscal_period_end(item.get("fiscalQuarterEnding") or item.get("period_end"))
+            timing = earnings_timing(item.get("time") or item.get("timing"))
+            est = parse_eps_forecast(item.get("epsForecast") if "epsForecast" in item else item.get("estimate"))
+            act = parse_eps_forecast(item.get("eps") if "eps" in item else item.get("actual"))
+            mcap = parse_market_cap(item.get("marketCap") if "marketCap" in item else item.get("market_cap"))
+            n_est = _opt_int(item.get("noOfEsts") if "noOfEsts" in item else item.get("num_estimates"))
+            cur_raw = item.get("currency")
+            cur = cur_raw.upper() if isinstance(cur_raw, str) and _CURRENCY_RE.match(cur_raw) else "USD"
+            for sym in syms:
+                rows.append({
+                    "symbol": sym,
+                    "report_date": report,
+                    "period_end": period_end,
+                    "timing": timing,
+                    "currency": cur,
+                    "estimate": est,
+                    "actual": act,
+                    "market_cap": mcap,
+                    "num_estimates": n_est,
+                })
+        return rows, skipped
+
+
 def _is_num(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool)
 
@@ -756,7 +1081,15 @@ def _tz(meta: dict):
         return timezone(timedelta(seconds=offset)) if _is_num(offset) else timezone.utc
 
 
-ADAPTERS = {"cboe": CboeProvider, "yahoo": YahooFrontProvider, "yahoo_equity": YahooEquityProvider, "tiingo": TiingoProvider, "eodhd": EodhdProvider}
+ADAPTERS = {
+    "cboe": CboeProvider,
+    "yahoo": YahooFrontProvider,
+    "yahoo_equity": YahooEquityProvider,
+    "tiingo": TiingoProvider,
+    "eodhd": EodhdProvider,
+    "alphavantage": AlphaVantageProvider,
+    "nasdaq": NasdaqProvider,
+}
 # Shipped examples (example, not a recommendation). Nothing is enabled until the user adopts one with an interval.
 EXAMPLE_PROVIDERS = (
     {"name": "cboe", "adapter": "cboe", "hosts": [CBOE_HOST], "quality": "delayed"},
@@ -764,8 +1097,10 @@ EXAMPLE_PROVIDERS = (
     {"name": "yahoo_equity", "adapter": "yahoo_equity", "hosts": [YAHOO_HOST], "quality": "unofficial"},
     {"name": "tiingo", "adapter": "tiingo", "hosts": [TIINGO_HOST], "quality": "official"},
     {"name": "eodhd", "adapter": "eodhd", "hosts": [EODHD_HOST], "quality": "official"},
+    {"name": "alphavantage", "adapter": "alphavantage", "hosts": [ALPHAVANTAGE_HOST], "quality": "official"},
+    {"name": "nasdaq", "adapter": "nasdaq", "hosts": [NASDAQ_HOST], "quality": "unofficial"},
 )
-EXAMPLE_ALLOWED_DOMAINS = (CBOE_HOST, YAHOO_HOST, TIINGO_HOST, EODHD_HOST)
+EXAMPLE_ALLOWED_DOMAINS = (CBOE_HOST, YAHOO_HOST, TIINGO_HOST, EODHD_HOST, ALPHAVANTAGE_HOST, NASDAQ_HOST)
 
 
 def make_provider(adapter: str) -> Provider:

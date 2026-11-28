@@ -30,10 +30,11 @@ MARKET = {
     "sink_state": (("key", "value"), "key"),
     "adhoc_symbols": (("symbol", "provider", "first_lookup_at", "last_lookup_at", "lookups", "bars_first", "bars_last", "requests",
                        "owns_bars"), "symbol"),
-    "earnings": (("symbol", "report_date", "period_end", "timing", "currency", "estimate", "actual", "provider", "fetched_at"),
+    "earnings": (("symbol", "report_date", "period_end", "timing", "currency", "estimate", "actual",
+                  "market_cap", "num_estimates", "provider", "fetched_at"),
                  "symbol, report_date"),
-    "earnings_log": (("id", "symbol", "report_date", "period_end", "timing", "currency", "estimate", "actual", "provider",
-                      "fetched_at", "event"), "id"),
+    "earnings_log": (("id", "symbol", "report_date", "period_end", "timing", "currency", "estimate", "actual",
+                      "market_cap", "num_estimates", "provider", "fetched_at", "event"), "id"),
 }
 AUTH = {
     "tokens": (("id", "name", "scopes", "secret_hash", "prev_hash", "prev_valid_until", "created_at", "expires_at",
