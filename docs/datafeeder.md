@@ -182,7 +182,7 @@ narrows it; default provider `eodhd` (any adapter name; the provider need not be
 - **Table `adhoc_symbols`** (both backends, in `db migrate`): symbol, provider, first/last_lookup_at, lookups, bars_first/last, requests,
   `owns_bars` (1 only when the lookup created the bars; sticky). `GET /v1/lookup` and the MCP tool `list_lookups` list them with
   `last_bar`, `looked_up_at`, live `maintained`. There is NO REST/MCP way to start a lookup (the API stays read-only).
-- **Purge:** `datafeeder lookup purge SYMBOL... [--dry-run|--yes]` (flags after the symbols): without `--yes` it only prints the counts (`--dry-run` is only for `lookup purge`; passing `--dry-run` to `datafeeder lookup SYMBOL` or `lookup list` is refused with exit code 2 without fetching or writing anything).
+- **Purge:** `datafeeder lookup purge SYMBOL... [--dry-run|--yes]` (flags after the symbols): without `--yes` it only prints the counts (`--dry-run` is only for `lookup purge`; passing `--dry-run` to `datafeeder lookup SYMBOL` is refused with exit code 2 without fetching or writing anything; `lookup list` only reads, so it accepts the flag and lists as usual).
   Deletes only for symbols in `adhoc_symbols` and not maintained by a list or the watchlist; bars, `bars_log` and adjustment events only
   when `owns_bars`; quotes only of the lookup's provider; one `lists_history` row per symbol (subject `lookup:SYMBOL`). `lookup list`
   shows the ad-hoc symbols. `list` and `purge` are verbs only in lowercase as the first word.
@@ -217,12 +217,27 @@ never collects earnings).
   refused (nothing stored). Check against the real account: run `earnings collect AAPL --days-back 120 --days-ahead 120` and compare
   `earnings show AAPL` with EODHD's site.
 - **Tables (both backends, in `db migrate`):** `earnings` (current view, key `symbol, report_date`: period_end, timing, currency,
-  estimate, actual, provider, fetched_at) and the append-only `earnings_log` (same columns plus `event`), following the
+  estimate, actual, market_cap, num_estimates, provider, fetched_at, unconfirmed_since, moved_to) and the append-only `earnings_log` (same columns plus `event`), following the
   bars/bars_log pattern: a re-fetch updates the row (estimates and actuals are revised) and logs a version only when a value changed
   (`new`, `revised`); an unchanged re-fetch only refreshes `fetched_at`. A stored row with the same `period_end` but another
   `report_date` (the company moved the date) is removed from `earnings` and logged as `moved`, unless that row already has an
   `actual` (that report happened; a second report of the same period is never dropped). Rows the provider returns outside
-  `from..to` are not stored (counted as skipped; EODHD documents that `symbols` filters the date window, unverified here).
+  `from..to` (used only to detect moves, see Confirmation) are not stored (counted as skipped; EODHD documents that `symbols` filters the date window, unverified here).
+- **Confirmation (2026-11-30):** a report that moved beyond the collected window, or was cancelled, stays stored at its old date; it is
+  **marked** (`unconfirmed_since`, and `moved_to` when known), never deleted for that, and readers see `confirmed: false`. `fetched_at` is not
+  the signal (an enrichment restamps another source's row only when it changes something). Rules:
+  only rows later than the market's today with no `actual`; only after a `--all` collection, and only the source that owns a row's date marks it as
+  gone, on days its answer covered. A failed or empty answer marks nothing (for `nasdaq`, per day: a failed or empty day marks nothing on it); an
+  answer listing fewer than 75% of the reports stored for those days (the stored ones it still lists, not its row count), when 20 or more are
+  stored, is taken as cut short: none of them is marked as gone and the report says `confirmation_skipped` (it stays skipped while answers stay that
+  short). For `nasdaq` each day with 20 or more stored is judged on its own first, then the days left together. A report the answer places outside
+  the stored window under the same `period_end` is marked `moved_to` (also in a per-symbol collection, and even in a short answer). The source that
+  owns the date listing it again confirms it. A second source listing the very same date confirms a row the main source left out, never one marked
+  `moved_to` (nor does `nasdaq` revive its own row once so marked). When the main source left a report out and the second source lists that period
+  only on another date, the row shows that date as `moved_to`. A per-symbol collection does
+  not mark absent reports, and rows of a provider that is no longer collected are never marked. The report counts `unconfirmed` (newly marked).
+  Readers keep showing a marked date, labelled: items carry `confirmed` and `moved_to`; `/v1/earnings` and `earnings show` also say whether
+  the next report is confirmed and the new date when known (`next_report_confirmed`, `next_report_moved_to`).
 - **Read:** `GET /v1/earnings?symbol=&from=&to=` (one symbol; MCP tool `get_earnings`) and `GET /v1/earnings/calendar?from=&to=[&limit=]` (all symbols in a date range, up to 93 days; read scope; see `docs/datafeeder_api.md`).
 
 ## Fetching (`fetch.py`)

@@ -10,6 +10,20 @@ calendar format is UNVERIFIED against the real API from this repo: the
 parser is tolerant, see `EodhdProvider.parse_earnings`). Rows are stored by
 `MarketStore.earnings_write` (current view `earnings`, append-only
 `earnings_log`). One failing symbol or batch never stops the others.
+
+Confirmation (2026-11-30): a stored future report the latest successful
+collection did not confirm is marked, never deleted for that (`confirmed:
+false` to readers). Only the source that owns a row's date marks it as gone,
+and only on days it answered for: a failed or empty answer, or one holding
+few of the reports stored, marks nothing (per day for a source asked a day at
+a time). A report the answer places outside the stored window is marked moved,
+and an enriching source never confirms it again. A report the main source
+dropped that an enriching source lists on another date shows that date as
+`moved_to`. `fetched_at` says nothing about this.
+
+Readers still get an unconfirmed date, labelled (`confirmed: false`, and
+`moved_to` when the answer placed that report on another date); only the
+Analysts' earnings filter leaves it out.
 """
 import re
 from datetime import date, timedelta
@@ -20,10 +34,17 @@ from datafeeder.lookup import _clean
 
 BATCH = 50          # symbols per calendar request (keeps the URL short)
 ITEM_FIELDS = ("report_date", "period_end", "timing", "estimate", "actual",
-               "currency", "fetched_at")
+               "currency", "fetched_at", "confirmed", "moved_to")
 CALENDAR_FIELDS = ("symbol", "report_date", "period_end", "timing",
                    "estimate", "actual", "currency", "market_cap",
-                   "num_estimates", "provider", "fetched_at")
+                   "num_estimates", "provider", "fetched_at", "confirmed",
+                   "moved_to")
+# An answer holding fewer than SUSPECT_SHARE of the reports stored for the same
+# days (when SUSPECT_MIN_ROWS or more are stored) is taken as cut short and
+# marks none of them as gone. A source asked a day at a time is judged for each
+# day first, then over the days left (mechanism limits).
+SUSPECT_MIN_ROWS = 20
+SUSPECT_SHARE = 0.75
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 
 
@@ -52,12 +73,39 @@ def list_symbols(store, name: str) -> list[str]:
 
 def item(row: dict) -> dict:
     """A stored row as the API, the MCP tool and the CLI show it."""
-    return {k: row[k] for k in ITEM_FIELDS}
+    return {**{k: row[k] for k in ITEM_FIELDS if k != "confirmed"},
+            "confirmed": row.get("unconfirmed_since") is None}
 
 
 def calendar_item(row: dict) -> dict:
     """A stored row as the calendar API and CLI show it."""
-    return {k: row.get(k) for k in CALENDAR_FIELDS}
+    return {**{k: row.get(k) for k in CALENDAR_FIELDS},
+            "confirmed": row.get("unconfirmed_since") is None}
+
+
+def upcoming(rows, day: str | None, today: str) -> tuple:
+    """(confirmed, moved_to) for the next report of one symbol, `day` being
+    its first stored date on or after `today` (None: none) and `rows` every
+    stored row of it. `confirmed` is that row's (None without one). `moved_to`
+    is that row's new date; when it has none, the earliest date from `today`
+    on that another stored report was moved to and that comes before `day`
+    (so a report whose old date has passed is not lost)."""
+    row = next((r for r in rows if r["report_date"] == day), None)
+    confirmed = None if row is None else row.get("unconfirmed_since") is None
+    if row is not None and row.get("moved_to"):
+        return confirmed, row["moved_to"]
+    ahead = [r["moved_to"] for r in rows
+             if r.get("moved_to") and r["moved_to"] >= today
+             and (day is None or r["moved_to"] < day)]
+    return confirmed, min(ahead, default=None)
+
+
+def next_report(store, symbol: str, today: str) -> dict:
+    """The next report of `symbol` as the API and the CLI show it."""
+    day = store.earnings_next(symbol, today)
+    confirmed, moved_to = upcoming(store.read_earnings(symbol), day, today)
+    return {"next_report_date": day, "next_report_confirmed": confirmed,
+            "next_report_moved_to": moved_to}
 
 
 def _iter_days(start: str, end: str) -> list[str]:
@@ -69,12 +117,72 @@ def _iter_days(start: str, end: str) -> list[str]:
     return days
 
 
-def _writer(store, provider):
-    """`earnings_write` for this provider: one marked `calendar_enrich_only`
-    never moves or overwrites what another provider stored."""
+def _outside(rows, start: str, end: str) -> list:
+    return [r for r in rows if not start <= r["report_date"] <= end]
+
+
+def _store(store, provider, clock, inside, outside, res) -> None:
+    """Write the rows inside the window and mark the stored reports the answer
+    places outside it, adding to the counts of `res`. A provider marked
+    `calendar_enrich_only` never moves, marks or overwrites what another
+    provider stored."""
     enrich = bool(getattr(provider, "calendar_enrich_only", False))
-    return lambda rows: store.earnings_write(rows, provider.name,
-                                             enrich_only=enrich)
+    listed = {(r["symbol"], r["report_date"]) for r in [*inside, *outside]}
+    counts = store.earnings_write(
+        inside, provider.name, enrich_only=enrich,
+        also={(r["symbol"], r["report_date"]) for r in outside})
+    for k, v in counts.items():
+        res[k] += v
+    today = market_today(store, clock).isoformat()
+    moved = [
+        (old["symbol"], old["report_date"], r["report_date"])
+        for r in outside
+        for old in store.earnings_elsewhere(r["symbol"], r.get("period_end"),
+                                            r["report_date"])
+        if old["report_date"] > today
+        and (old["symbol"], old["report_date"]) not in listed
+        and (not enrich or old["provider"] == provider.name)]
+    res["unconfirmed"] += store.earnings_unconfirm(moved)
+
+
+def _cut_short(stored, listed) -> int | None:
+    """How many of the `stored` reports the answer lists, when that is so few
+    that it is taken as cut short; else None."""
+    found = sum(k in listed for k in stored)
+    few = (len(stored) >= SUSPECT_MIN_ROWS
+           and found < SUSPECT_SHARE * len(stored))
+    return found if few else None
+
+
+def _mark_gone(store, res, stored, listed, by_day: bool) -> None:
+    """Mark the reports of `stored` (confirmed before this collection, on days
+    it answered for) that the answer's `listed` (symbol, date) lack. `by_day`:
+    each day was its own answer."""
+    notes = []
+    if by_day:
+        days = {}
+        for key in stored:
+            days.setdefault(key[1], []).append(key)
+        short = {}
+        for day, keys in sorted(days.items()):
+            found = _cut_short(keys, listed)
+            if found is not None:
+                short[day] = f"{day} lists {found} of {len(keys)}"
+        if short:
+            notes.append(
+                f"{len(short)} day(s) list few of the reports stored for them "
+                f"({'; '.join(list(short.values())[:5])}): taken as "
+                "incomplete, none of them marked as gone")
+            stored = [k for k in stored if k[1] not in short]
+    found = _cut_short(stored, listed)
+    if found is not None:
+        notes.append(
+            f"the answer lists {found} of the {len(stored)} reports stored for "
+            "those days: taken as incomplete, none marked as gone")
+        stored = []
+    res["confirmation_skipped"] = "; ".join(notes) or None
+    res["unconfirmed"] += store.earnings_unconfirm(
+        [(sym, day, None) for sym, day in stored if (sym, day) not in listed])
 
 
 def collect(symbols, store, provider, fetcher, clock, start: str,
@@ -91,8 +199,8 @@ def collect(symbols, store, provider, fetcher, clock, start: str,
         raise ValueError(f"provider {provider.name} has no earnings calendar")
     res = {"provider": provider.name, "from": start, "to": end,
            "requests": 0, "new": 0, "revised": 0, "unchanged": 0,
-           "moved": 0, "skipped": 0, "symbols_with_rows": [],
-           "symbols_without_rows": [], "errors": []}
+           "moved": 0, "skipped": 0, "unconfirmed": 0,
+           "symbols_with_rows": [], "symbols_without_rows": [], "errors": []}
     good = []
     for sym in dict.fromkeys(symbols):
         try:
@@ -102,7 +210,6 @@ def collect(symbols, store, provider, fetcher, clock, start: str,
             res["errors"].append(f"{sym}: {_clean(e, provider.name)}")
     if not good:
         return res
-    write = _writer(store, provider)
     seen, asked = set(), []
     if getattr(provider, "single_calendar_request", False):
         try:
@@ -114,16 +221,15 @@ def collect(symbols, store, provider, fetcher, clock, start: str,
             asked = list(good)
             inside = [r for r in rows if start <= r["report_date"] <= end]
             res["skipped"] += skipped + len(rows) - len(inside)
-            counts = write(inside)
-            for k, v in counts.items():
-                res[k] += v
+            _store(store, provider, clock, inside,
+                   _outside(rows, start, end), res)
             seen.update(r["symbol"] for r in inside)
         except Exception as e:
             res["errors"].append(f"{','.join(good)}: "
                                  f"{_clean(e, provider.name)}")
     elif getattr(provider, "earnings_by_day", False):
         codes = provider.earnings_codes(good)
-        all_rows = []
+        all_rows, outside = [], []
         any_ok = False
         for day in _iter_days(start, end):
             try:
@@ -139,11 +245,10 @@ def collect(symbols, store, provider, fetcher, clock, start: str,
             inside = [r for r in rows if start <= r["report_date"] <= end]
             res["skipped"] += skipped + len(rows) - len(inside)
             all_rows.extend(inside)
+            outside.extend(_outside(rows, start, end))
         if any_ok:
             asked = list(good)
-            counts = write(all_rows)
-            for k, v in counts.items():
-                res[k] += v
+            _store(store, provider, clock, all_rows, outside, res)
             seen.update(r["symbol"] for r in all_rows)
     else:
         for i in range(0, len(good), BATCH):
@@ -161,11 +266,10 @@ def collect(symbols, store, provider, fetcher, clock, start: str,
             asked += batch
             inside = [r for r in rows if start <= r["report_date"] <= end]
             res["skipped"] += skipped + len(rows) - len(inside)
-            rows = inside               # only the window asked for is stored
-            counts = write(rows)
-            for k, v in counts.items():
-                res[k] += v
-            seen.update(r["symbol"] for r in rows)
+            # only the window asked for is stored
+            _store(store, provider, clock, inside,
+                   _outside(rows, start, end), res)
+            seen.update(r["symbol"] for r in inside)
     res["symbols_with_rows"] = [s for s in asked if s in seen]
     res["symbols_without_rows"] = [s for s in asked if s not in seen]
     return res
@@ -185,8 +289,18 @@ def collect_calendar(store, provider, fetcher, clock, start: str,
             "earnings collection (--all)")
     res = {"provider": provider.name, "from": start, "to": end,
            "requests": 0, "new": 0, "revised": 0, "unchanged": 0,
-           "moved": 0, "skipped": 0, "symbols_count": 0, "errors": []}
-    all_rows = []
+           "moved": 0, "skipped": 0, "unconfirmed": 0,
+           "confirmation_skipped": None, "symbols_count": 0, "errors": []}
+    all_rows, outside = [], []
+    answered = set()    # the days a usable, non-empty answer covered
+
+    def take(rows, skipped):
+        inside = [r for r in rows if start <= r["report_date"] <= end]
+        res["skipped"] += skipped + len(rows) - len(inside)
+        all_rows.extend(inside)
+        outside.extend(_outside(rows, start, end))
+        return inside
+
     if getattr(provider, "earnings_by_day", False):
         for day in _iter_days(start, end):
             try:
@@ -198,23 +312,26 @@ def collect_calendar(store, provider, fetcher, clock, start: str,
             except Exception as e:
                 res["errors"].append(f"{day}: {_clean(e, provider.name)}")
                 continue
-            inside = [r for r in rows if start <= r["report_date"] <= end]
-            res["skipped"] += skipped + len(rows) - len(inside)
-            all_rows.extend(inside)
+            if take(rows, skipped):
+                answered.add(day)
     else:
         try:
             request = provider.earnings_calendar_request(start, end)
             res["requests"] += 1
             text = fetcher.fetch(request).text
             rows, skipped = provider.parse_earnings(text, None)
-            inside = [r for r in rows if start <= r["report_date"] <= end]
-            res["skipped"] += skipped + len(rows) - len(inside)
-            all_rows.extend(inside)
+            if take(rows, skipped):
+                answered.update(_iter_days(start, end))
         except Exception as e:
             res["errors"].append(f"{start}..{end}: {_clean(e, provider.name)}")
-    if all_rows:
-        counts = _writer(store, provider)(all_rows)
-        for k, v in counts.items():
-            res[k] += v
+    if all_rows or outside:
+        today = market_today(store, clock).isoformat()
+        stored = [k for k in store.earnings_confirmed(
+            provider.name, start, end, today) if k[1] in answered]
+        _store(store, provider, clock, all_rows, outside, res)
+        _mark_gone(store, res, stored, {
+            (r["symbol"], r["report_date"]) for r in all_rows
+            if r["report_date"] > today and r["report_date"] in answered},
+            by_day=bool(getattr(provider, "earnings_by_day", False)))
     res["symbols_count"] = len({r["symbol"] for r in all_rows})
     return res

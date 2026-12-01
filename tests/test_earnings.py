@@ -448,7 +448,8 @@ def test_api_earnings_shape(app):
     assert b["items"][0] == {
         "report_date": "2025-10-30", "period_end": "2025-09-30",
         "timing": "after_market", "estimate": 1.77, "actual": 1.85,
-        "currency": "USD", "fetched_at": b["items"][0]["fetched_at"]}
+        "currency": "USD", "fetched_at": b["items"][0]["fetched_at"],
+        "confirmed": True, "moved_to": None}
 
 
 def test_api_to_defaults_to_366_days_and_is_capped(app):

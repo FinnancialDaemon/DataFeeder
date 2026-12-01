@@ -473,10 +473,17 @@ def test_cli_uppercase_purge_and_list_are_symbols_not_verbs(inst, cli_tok):
     assert "purge" in text.lower() and "dry run" not in text.lower()
 
 
-@pytest.mark.parametrize("argv", [("lookup", "AAPL", "--dry-run"), ("lookup", "list", "--dry-run")])
-def test_cli_lookup_and_list_dry_run_refuses_before_store_or_network(inst, cli_tok, argv):
+def test_cli_list_accepts_dry_run_and_only_reads(inst, cli_tok):
+    cli(inst, "lookup", "AAPL", fetcher=Fetcher())
     f = Fetcher()
-    code, text = cli(inst, *argv, fetcher=f)
+    code, text = cli(inst, "lookup", "list", "--dry-run", fetcher=f)
+    assert code == 0 and "AAPL" in text and f.calls == []
+    assert text == cli(inst, "lookup", "list")[1]
+
+
+def test_cli_lookup_dry_run_refuses_before_store_or_network(inst, cli_tok):
+    f = Fetcher()
+    code, text = cli(inst, "lookup", "AAPL", "--dry-run", fetcher=f)
     assert code == 2
     assert "datafeeder lookup purge" in text
     assert f.calls == []

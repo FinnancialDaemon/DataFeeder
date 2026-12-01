@@ -101,9 +101,12 @@ CREATE TABLE IF NOT EXISTS adhoc_symbols (
 -- before_market | after_market | unknown; period_end is the fiscal period end. `earnings_log` is append-only, like bars_log:
 -- one row per version first seen (event 'new' or 'revised') and one per row dropped because the same period was re-dated
 -- (event 'moved': the old report_date and its last values; a row that already has an actual is never dropped as moved).
+-- unconfirmed_since (NULL = confirmed) and moved_to: the latest successful collection did not confirm this date (it left the
+-- report out, or placed the same period at moved_to, outside the window it stored); earnings.py decides, nothing is deleted.
 CREATE TABLE IF NOT EXISTS earnings (
     symbol TEXT NOT NULL, report_date TEXT NOT NULL, period_end TEXT, timing TEXT NOT NULL, currency TEXT,
     estimate REAL, actual REAL, market_cap REAL, num_estimates INTEGER, provider TEXT NOT NULL, fetched_at TEXT NOT NULL,
+    unconfirmed_since TEXT, moved_to TEXT,
     PRIMARY KEY (symbol, report_date)
 );
 CREATE TABLE IF NOT EXISTS earnings_log (
@@ -132,8 +135,15 @@ TABLES = ("bars", "quotes", "source_health", "settings", "settings_history", "ba
           "lists", "list_members", "lists_history", "outbox", "sink_state", "adhoc_symbols", "earnings", "earnings_log")
 EARNINGS_COLUMNS = ("symbol", "report_date", "period_end", "timing", "currency", "estimate", "actual",
                     "market_cap", "num_estimates", "provider", "fetched_at")
+EARNINGS_MARKS = ("unconfirmed_since", "moved_to")      # of the current view only, never of `earnings_log`
+_EARNINGS_READ = ", ".join(EARNINGS_COLUMNS + EARNINGS_MARKS)
 _EARNINGS_VALUES = ("period_end", "timing", "currency", "estimate", "actual", "market_cap", "num_estimates")
 _ENRICHMENT_VALUES = ("market_cap", "num_estimates")
+
+
+def _export_columns(columns, have) -> str:
+    """The select list of an export: an earnings mark the source table lacks (an older database) reads as NULL."""
+    return ", ".join(f"NULL AS {c}" if c in EARNINGS_MARKS and c not in have else c for c in columns)
 
 
 def _table(name: str) -> str:
@@ -195,6 +205,9 @@ class MarketStore:
                     self.db.execute(f"ALTER TABLE {tbl} ADD COLUMN market_cap REAL")
                 if "num_estimates" not in cols:
                     self.db.execute(f"ALTER TABLE {tbl} ADD COLUMN num_estimates INTEGER")
+                for mark in EARNINGS_MARKS if tbl == "earnings" else ():
+                    if mark not in cols:                       # existing rows start confirmed (NULL)
+                        self.db.execute(f"ALTER TABLE {tbl} ADD COLUMN {mark} TEXT")
         if not had_latest:               # migration: an older file has quotes but no latest_quote table yet
             with self.db:
                 self.db.execute(LATEST_QUOTE_FILL)
@@ -222,8 +235,11 @@ class MarketStore:
         return self.db.execute(f"SELECT COUNT(*) FROM {_table(table)}").fetchone()[0]
 
     def stream_rows(self, table: str, columns, order: str, size: int = 5000):
-        """Rows of `table` (tuples of `columns`) in `order`, in batches, without holding the table in memory."""
-        cur = self.db.execute(f"SELECT {', '.join(columns)} FROM {_table(table)} ORDER BY {order}")
+        """Rows of `table` (tuples of `columns`) in `order`, in batches, without holding the table in memory. An earnings
+        mark a read-only older file does not have yet reads as NULL."""
+        have = {r[1] for r in self.db.execute(f"PRAGMA table_info({_table(table)})")}
+        select = _export_columns(columns, have)
+        cur = self.db.execute(f"SELECT {select} FROM {_table(table)} ORDER BY {order}")
         while batch := cur.fetchmany(size):
             yield [tuple(r) for r in batch]
 
@@ -700,7 +716,7 @@ class MarketStore:
             r.get("num_estimates") if r.get("num_estimates") is not None else old["num_estimates"],
         )
 
-    def earnings_write(self, rows, provider: str, *, enrich_only: bool = False) -> dict:
+    def earnings_write(self, rows, provider: str, *, enrich_only: bool = False, also=()) -> dict:
         """Store calendar rows ({symbol, report_date, period_end, timing, currency, estimate, actual[, market_cap, num_estimates]})
         in one transaction. A new (symbol, report_date) is inserted, a changed one updated, an unchanged one only gets a new
         fetched_at; each new or changed version is appended to `earnings_log`. Non-null metadata stored earlier is preserved
@@ -709,14 +725,19 @@ class MarketStore:
         `actual` (that report happened: a second report of the same period is never dropped); its market_cap and
         num_estimates pass to the new row. `enrich_only` (a provider that is not the source of dates): where another provider
         holds the row (same date, else same period_end) only market_cap, num_estimates and missing fields are written to it,
-        its date and provider stay; such a call moves or deletes only its own rows. Returns {new, revised, unchanged, moved}."""
+        its date and provider stay; such a call moves or deletes only its own rows. `also`: (symbol, report_date) pairs the
+        same answer lists but does not store (outside the window): their stored rows are not taken as moved. A row this call
+        writes at its own date is confirmed again (an `enrich_only` call never revives a date marked as moved away from).
+        An unconfirmed row of another provider whose report an `enrich_only` call lists only on another date gets that date
+        as `moved_to`.
+        Returns {new, revised, unchanged, moved}."""
         stamp = fmt_time(self.clock.now())
         counts = {"new": 0, "revised": 0, "unchanged": 0, "moved": 0}
-        keys = {(r["symbol"], r["report_date"]) for r in rows}
+        keys = {(r["symbol"], r["report_date"]) for r in rows} | set(also)
         val_cols = ", ".join(_EARNINGS_VALUES)
         with self._lock, self.db:
             for r in rows:
-                if enrich_only and self._earnings_enrich(r, provider, stamp, counts):
+                if enrich_only and self._earnings_enrich(r, provider, stamp, counts, keys):
                     continue
                 old = self.db.execute(
                     f"SELECT {val_cols}, provider FROM earnings WHERE symbol=? AND report_date=?",
@@ -736,6 +757,9 @@ class MarketStore:
                 )
                 full = (r["symbol"], r["report_date"], *vals, provider, stamp)
                 self._earnings_upsert(full)
+                kept = " AND moved_to IS NULL" if enrich_only else ""       # the main source's move stands
+                self.db.execute(f"UPDATE earnings SET unconfirmed_since=NULL, moved_to=NULL WHERE symbol=? AND report_date=?{kept}",
+                                (r["symbol"], r["report_date"]))
                 if event:
                     self._earnings_log(full, event)
                 counts[event or "unchanged"] += 1
@@ -743,8 +767,9 @@ class MarketStore:
                     self._earnings_drop(o, stamp, counts)
         return counts
 
-    def _earnings_enrich(self, r: dict, provider: str, stamp: str, counts: dict) -> bool:
-        """Write `r` onto the row another provider holds for this report (False when there is none)."""
+    def _earnings_enrich(self, r: dict, provider: str, stamp: str, counts: dict, listed: set) -> bool:
+        """Write `r` onto the row another provider holds for this report (False when there is none). `listed`: the
+        (symbol, report_date) pairs of the whole answer."""
         cols = ", ".join(EARNINGS_COLUMNS)
         target = self.db.execute(f"SELECT {cols} FROM earnings WHERE symbol=? AND report_date=? AND provider<>?",
                                  (r["symbol"], r["report_date"], provider)).fetchone()
@@ -771,12 +796,49 @@ class MarketStore:
             self._earnings_upsert(full)
             self._earnings_log(full, "revised")
             counts["revised"] += 1
+        if target["report_date"] == r["report_date"]:        # a second source lists this very date
+            self.db.execute("UPDATE earnings SET unconfirmed_since=NULL WHERE symbol=? AND report_date=? AND moved_to IS NULL",
+                            (r["symbol"], r["report_date"]))
+        elif (r["symbol"], target["report_date"]) not in listed:  # dropped there, and listed here on another date only
+            self.db.execute("UPDATE earnings SET moved_to=? WHERE symbol=? AND report_date=?"
+                            " AND unconfirmed_since IS NOT NULL AND moved_to IS NULL",
+                            (r["report_date"], r["symbol"], target["report_date"]))
         # an earlier row of this source for the same report would show a second date: drop it
         own = [o for o in self._earnings_same_period(r["symbol"], r.get("period_end"), target["report_date"])
                if o["provider"] == provider]
         for o in own:
             self._earnings_drop(o, stamp, counts)
         return True
+
+    def earnings_confirmed(self, provider: str, start: str, end: str, after: str) -> list[tuple[str, str]]:
+        """(symbol, report_date) of the confirmed, unreported rows of `provider` in start..end and later than `after`."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT symbol, report_date FROM earnings WHERE provider=? AND report_date>=? AND report_date<=?"
+                " AND report_date>? AND actual IS NULL AND unconfirmed_since IS NULL ORDER BY report_date, symbol",
+                (provider, start, end, after)).fetchall()
+        return [(r["symbol"], r["report_date"]) for r in rows]
+
+    def earnings_elsewhere(self, symbol: str, period_end, report_date: str) -> list[dict]:
+        """The unreported rows of the same fiscal period stored under another date than `report_date`."""
+        with self._lock:
+            return [dict(r) for r in self._earnings_same_period(symbol, period_end, report_date)]
+
+    def earnings_unconfirm(self, marks) -> int:
+        """Mark rows ((symbol, report_date, moved_to or None) each) as not confirmed; returns how many were confirmed before.
+        The first `unconfirmed_since` stays; a known `moved_to` is never erased here."""
+        stamp, newly = fmt_time(self.clock.now()), 0
+        with self._lock, self.db:
+            for symbol, report_date, moved_to in marks:
+                old = self.db.execute("SELECT unconfirmed_since FROM earnings WHERE symbol=? AND report_date=?",
+                                      (symbol, report_date)).fetchone()
+                if old is None:
+                    continue
+                newly += old["unconfirmed_since"] is None
+                self.db.execute("UPDATE earnings SET unconfirmed_since=?, moved_to=COALESCE(?, moved_to)"
+                                " WHERE symbol=? AND report_date=?",
+                                (old["unconfirmed_since"] or stamp, moved_to, symbol, report_date))
+        return newly
 
     def _earnings_same_period(self, symbol: str, period_end, report_date: str) -> list:
         """Unreported rows of the same fiscal period under another report date."""
@@ -819,7 +881,7 @@ class MarketStore:
                       limit: int | None = None) -> list[dict]:
         """Stored calendar rows of `symbol`, report_date ascending; `start` and `end` are inclusive dates; `limit` keeps the
         first `limit` rows of the range."""
-        sql = f"SELECT {', '.join(EARNINGS_COLUMNS)} FROM earnings WHERE symbol=? AND report_date>=? AND report_date<=? ORDER BY report_date"
+        sql = f"SELECT {_EARNINGS_READ} FROM earnings WHERE symbol=? AND report_date>=? AND report_date<=? ORDER BY report_date"
         args = [symbol, start or "", end or "\uffff"]
         if limit is not None:
             sql += " LIMIT ?"
@@ -830,7 +892,7 @@ class MarketStore:
     def read_earnings_calendar(self, start: str, end: str, limit: int | None = None) -> list[dict]:
         """All stored calendar rows with `start <= report_date <= end`, ordered by `(report_date, symbol)`."""
         sql = (
-            f"SELECT {', '.join(EARNINGS_COLUMNS)} FROM earnings"
+            f"SELECT {_EARNINGS_READ} FROM earnings"
             " WHERE report_date>=? AND report_date<=? ORDER BY report_date, symbol"
         )
         args: list = [start, end]

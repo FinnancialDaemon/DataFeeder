@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS adhoc_symbols (
 CREATE TABLE IF NOT EXISTS earnings (
     symbol {C} NOT NULL, report_date {C} NOT NULL, period_end {C}, timing {C} NOT NULL, currency {C},
     estimate DOUBLE PRECISION, actual DOUBLE PRECISION, market_cap DOUBLE PRECISION, num_estimates INTEGER,
-    provider {C} NOT NULL, fetched_at {C} NOT NULL,
+    provider {C} NOT NULL, fetched_at {C} NOT NULL, unconfirmed_since {C}, moved_to {C},
     PRIMARY KEY (symbol, report_date)
 );
 CREATE TABLE IF NOT EXISTS earnings_log (
@@ -342,6 +342,8 @@ class PgDb:
             for tbl in ("earnings", "earnings_log"):
                 self.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS market_cap DOUBLE PRECISION")
                 self.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS num_estimates INTEGER")
+            for mark in ("unconfirmed_since", "moved_to"):     # existing rows start confirmed (NULL)
+                self.execute(f'ALTER TABLE earnings ADD COLUMN IF NOT EXISTS {mark} TEXT COLLATE "C"')
             if not had_latest:                 # migration: an older schema has quotes but no latest_quote table yet
                 from datafeeder.store import LATEST_QUOTE_FILL
                 self.execute(LATEST_QUOTE_FILL)

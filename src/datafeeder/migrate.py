@@ -31,7 +31,7 @@ MARKET = {
     "adhoc_symbols": (("symbol", "provider", "first_lookup_at", "last_lookup_at", "lookups", "bars_first", "bars_last", "requests",
                        "owns_bars"), "symbol"),
     "earnings": (("symbol", "report_date", "period_end", "timing", "currency", "estimate", "actual",
-                  "market_cap", "num_estimates", "provider", "fetched_at"),
+                  "market_cap", "num_estimates", "provider", "fetched_at", "unconfirmed_since", "moved_to"),
                  "symbol, report_date"),
     "earnings_log": (("id", "symbol", "report_date", "period_end", "timing", "currency", "estimate", "actual",
                       "market_cap", "num_estimates", "provider", "fetched_at", "event"), "id"),

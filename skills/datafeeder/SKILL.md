@@ -82,4 +82,6 @@ report them, do not infer a recommendation from them. You cannot change them; th
   lookup (CLI only); ask the person to run it.
 - Earnings: `get_earnings(symbol, from_date, to_date?)` returns only what the person collected (`datafeeder earnings collect`); a
   not-found error or an empty window does not mean there is no report. Check `fetched_at`; report dates can move. `timing` says
-  before or after the session (`unknown` when the provider did not say). You cannot fetch earnings; ask the person.
+  before or after the session (`unknown` when the provider did not say). `confirmed: false`: the latest collection did not confirm that
+  date (moved or cancelled): say so. `moved_to` / `next_report_moved_to`: the new date known for that report, not confirmed
+  either: say both dates. `next_report_confirmed: false`: the next date shown is not confirmed. You cannot fetch earnings; ask the person.

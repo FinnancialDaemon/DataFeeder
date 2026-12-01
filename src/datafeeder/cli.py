@@ -77,7 +77,7 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
             return _mcp(args, instance)
         if cmd == "db":
             return dbcmd.run(args, instance, clock, out)
-        if cmd == "lookup" and _lookup_verb(args) != "purge" and args.dry_run:
+        if cmd == "lookup" and _lookup_verb(args) is None and args.dry_run:
             out("error: datafeeder lookup SYMBOL fetches and writes; --dry-run only applies to 'datafeeder lookup purge'")
             return 2
         seeding = cmd == "lists" and getattr(args, "lists_cmd", None) == "seed" and not args.no_backfill      # seed fetches and writes bars
@@ -832,7 +832,7 @@ def _lookup_writes(args) -> bool:
 def _lookup(args, store, clock, fetcher, out):
     """`lookup SYMBOL [--days N] [--provider NAME] [--json]`: ONE retrieval (lookup.py). No list, level, watchlist or schedule is touched."""
     verb = _lookup_verb(args)
-    if verb != "purge" and args.dry_run:
+    if verb is None and args.dry_run:
         out("error: datafeeder lookup SYMBOL fetches and writes; --dry-run only applies to 'datafeeder lookup purge'")
         return 2
     if verb == "list":
@@ -912,6 +912,24 @@ def _lookup_purge(args, store, out):
     return 1 if res["refused"] else 0
 
 
+def _unconfirmed_note(row) -> str:
+    """What the listing adds to a row the latest collection did not confirm ("" for a confirmed one)."""
+    if not row.get("unconfirmed_since"):
+        return ""
+    return f"  not confirmed since {row['unconfirmed_since'][:10]}" + (f" (now {row['moved_to']})" if row.get("moved_to") else "")
+
+
+def _next_report_line(n) -> str:
+    """The last line of `earnings show`: the next report, never shown as confirmed when it is not."""
+    day, moved = n["next_report_date"], n["next_report_moved_to"]
+    line = f"next report: {day or 'none stored'}"
+    if n["next_report_confirmed"] is False:
+        line += " (not confirmed" + (f"; moved to {moved}, not confirmed" if moved else "") + ")"
+    elif moved:
+        line += f" ({'an earlier' if day else 'a'} report was moved to {moved}, not confirmed)"
+    return line
+
+
 def _earnings_window(args, store, clock):
     """(from, to) of `earnings collect`: --from and --to, or --days-back and --days-ahead (from the market's today); exactly one
     complete pair, no default. ValueError says what is missing."""
@@ -954,12 +972,12 @@ def _earnings(args, store, clock, fetcher, out):
         for r in rows:
             num = lambda v: "-" if v is None else f"{v:g}"      # noqa: E731
             out(f"{r['report_date']}  period {r['period_end'] or '-':10}  {r['timing']:13}  est {num(r['estimate']):>8}  "
-                f"act {num(r['actual']):>8}  {r['currency'] or '-':3}  ({r['provider']}, fetched {r['fetched_at']})")
+                f"act {num(r['actual']):>8}  {r['currency'] or '-':3}  ({r['provider']}, fetched {r['fetched_at']})"
+                + _unconfirmed_note(r))
         if not rows:
             out(f"no stored earnings for {sym[0]}" + (" in that window" if (start or end) else "")
                 + " (fetch with: datafeeder earnings collect SYMBOL --from D --to D)")
-        nxt = store.earnings_next(sym[0], earnings.market_today(store, clock).isoformat())
-        out(f"next report: {nxt or 'none stored'}")
+        out(_next_report_line(earnings.next_report(store, sym[0], earnings.market_today(store, clock).isoformat())))
         return 0
     if args.earnings_cmd == "calendar":
         try:
@@ -976,10 +994,11 @@ def _earnings(args, store, clock, fetcher, out):
             out(json.dumps({"from": start, "to": end, "providers": store.earnings_calendar_providers(start, end),
                             "count": len(items), "items": items}, sort_keys=True))
             return 0
-        for r in items:
+        for r, stored in zip(items, rows):
             num = lambda v: "-" if v is None else f"{v:g}"      # noqa: E731
             out(f"{r['report_date']}  {r['symbol']:10}  {r['timing']:13}  est {num(r['estimate']):>8}  "
-                f"mcap {num(r['market_cap']):>12}  ests {r['num_estimates'] if r['num_estimates'] is not None else '-':>3}  ({r['provider']})")
+                f"mcap {num(r['market_cap']):>12}  ests {r['num_estimates'] if r['num_estimates'] is not None else '-':>3}  ({r['provider']})"
+                + _unconfirmed_note(stored))
         if not items:
             out(f"no stored earnings in {start} .. {end}")
         return 0
@@ -1031,10 +1050,12 @@ def _earnings(args, store, clock, fetcher, out):
         out(json.dumps(r, sort_keys=True))
         return 1 if r["errors"] else 0
     out(f"{r['provider']:12} earnings {r['from']} .. {r['to']}: {r['new']} new, {r['revised']} revised, {r['unchanged']} unchanged, "
-        f"{r['moved']} moved; {r['requests']} requests"
+        f"{r['moved']} moved, {r['unconfirmed']} no longer confirmed; {r['requests']} requests"
         + (f"; {r['symbols_count']} symbols" if all_flag else ""))
     if not all_flag and r["symbols_without_rows"]:
         out(f"{'':12} no report in the window for: {', '.join(r['symbols_without_rows'])} (ETFs and indices have none)")
+    if r.get("confirmation_skipped"):
+        out(f"{'':12} confirmation check skipped: {r['confirmation_skipped']}")
     if r["skipped"]:
         out(f"{'':12} {r['skipped']} entries skipped (unreadable report_date, a code not asked for, or outside the window)")
     for err in r["errors"][:20]:

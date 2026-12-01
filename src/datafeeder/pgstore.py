@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from datafeeder.clock import Clock, SystemClock
 from datafeeder.errors import ConfigError
 from datafeeder.pgdb import IDENTITY_TABLES, PgDb, ts_utc
-from datafeeder.store import MarketStore, _table
+from datafeeder.store import MarketStore, _export_columns, _table
 
 
 class PostgresMarketStore(MarketStore):
@@ -57,7 +57,10 @@ class PostgresMarketStore(MarketStore):
 
     # migration hooks ------------------------------------------------------------------------------------------
     def stream_rows(self, table, columns, order, size=5000):
-        for batch in self.db.stream(f"SELECT {', '.join(columns)} FROM {_table(table)} ORDER BY {order}", size):
+        have = {r[0] for r in self.db.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?",
+            (_table(table),)).fetchall()}
+        for batch in self.db.stream(f"SELECT {_export_columns(columns, have)} FROM {_table(table)} ORDER BY {order}", size):
             yield [tuple(r) for r in batch]
 
     def import_rows(self, table, columns, rows) -> None:

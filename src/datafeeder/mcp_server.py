@@ -246,7 +246,11 @@ def build_server(rest: RestClient, name: str = "datafeeder"):
         """Stored earnings report dates of ONE stock (e.g. NVDA), to check whether a holding window crosses a report (gap risk).
         `from_date` (YYYY-MM-DD) is required; `to_date` is optional, at most 366 days later (the default). Items, by report_date:
         report_date, period_end (fiscal period end), timing (before_market | after_market | unknown), estimate, actual, currency,
-        fetched_at. `next_report_date` is the first stored report on or after today, or null. Only what the person collected
+        fetched_at, confirmed (false: the latest collection did not confirm that date, moved or cancelled; say so), moved_to
+        (the date that report was then placed at, when known; itself not confirmed).
+        `next_report_date` is the first stored report on or after today, or null; `next_report_confirmed` false: say that date
+        is not confirmed; `next_report_moved_to`: a new date known for the next report (of that row, or of an earlier report
+        moved before it), say it too, also when `next_report_date` is null. Only what the person collected
         (`datafeeder earnings collect`) is stored: an empty window is not proof of no report, and a symbol with nothing stored
         is an error (not found); check fetched_at for staleness. Dates can move. Returns JSON text."""
         return go("get_earnings", query={"symbol": symbol, "from": _day(from_date, "from_date") or _need("from_date"),

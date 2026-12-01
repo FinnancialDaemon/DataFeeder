@@ -492,7 +492,9 @@ class FeederApp:
 
     def _h_earnings(self, params, query):
         """Stored earnings report dates of ONE stock: `symbol` and `from` required, `to` optional (at most from + 366 days, the
-        default). `next_report_date` = the first stored report_date on or after today (market time zone), whatever the window.
+        default). `next_report_date` = the first stored report_date on or after today (market time zone), whatever the window,
+        also when the latest collection did not confirm it: `next_report_confirmed` and `next_report_moved_to` say so
+        (`earnings.upcoming`).
         A symbol with no stored earnings at all is 404. Collecting is CLI-only (`datafeeder earnings collect`)."""
         _unknown(query, {"symbol", "from", "to"})
         if "symbol" not in query:
@@ -521,7 +523,7 @@ class FeederApp:
         qualities = [quality_of(lists_mod.provider_adapter(store, n) or (n if n in ADAPTERS else ""))
                      for n in store.earnings_providers(symbol)]
         return {"symbol": symbol, "from": start, "to": end, "items": [earnings_mod.item(r) for r in rows],
-                "next_report_date": store.earnings_next(symbol, today), "quality": _worst(qualities)}
+                **earnings_mod.next_report(store, symbol, today), "quality": _worst(qualities)}
 
     def _h_earnings_calendar(self, params, query):
         """Stored earnings calendar rows across all symbols for `from..to` (both required, at most 93 days apart)."""

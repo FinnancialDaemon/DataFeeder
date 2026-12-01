@@ -246,29 +246,35 @@ stored earnings at all is **404** `not_found`. At most 400 items (a 367-day wind
 {"as_of": "...", "provider": "datafeeder", "quality": "official",
  "symbol": "AAPL", "from": "2025-10-01", "to": "2026-06-30",
  "items": [{"report_date": "2025-10-30", "period_end": "2025-09-30", "timing": "after_market", "estimate": 1.77, "actual": 1.85,
-            "currency": "USD", "fetched_at": "2026-01-05T12:00:00.000000Z"},
+            "currency": "USD", "fetched_at": "2026-01-05T12:00:00.000000Z", "confirmed": true, "moved_to": null},
            {"report_date": "2026-01-29", "period_end": "2025-12-31", "timing": "after_market", "estimate": 2.35, "actual": null,
-            "currency": "USD", "fetched_at": "2026-01-05T12:00:00.000000Z"}],
- "next_report_date": "2026-01-29"}
+            "currency": "USD", "fetched_at": "2026-01-05T12:00:00.000000Z", "confirmed": true, "moved_to": null}],
+ "next_report_date": "2026-01-29", "next_report_confirmed": true, "next_report_moved_to": null}
 ```
 
 `items` are ordered by `report_date` (the announcement day; `period_end` is the fiscal period end). `timing` is `before_market`,
 `after_market` or `unknown`. `estimate`, `actual`, `period_end` and `currency` may be `null`. `next_report_date` is the first stored
 `report_date` on or after today in the market clock's time zone, independent of the window, or `null`. Only what the person
+`confirmed` is false when the latest successful calendar collection did not confirm that date (the report was moved beyond the
+collected window or cancelled; see `docs/datafeeder.md`, Confirmation): do not rely on it. `moved_to` is the date the collection then
+placed that report at (`null` when unknown or confirmed); it is not stored as a report and is not confirmed. `next_report_date` still
+counts an unconfirmed row: `next_report_confirmed` is that row's `confirmed` (`null` without a date), and `next_report_moved_to` is its
+`moved_to`; when it has none, the earliest date from today on that another stored report was moved to and that comes before
+`next_report_date` (or any, when that is `null`: the old date has passed and only the new one is known). Only what the person
 collected is stored: an empty `items` is not proof that no report falls in the window; check `fetched_at` (dates can move: a
 re-fetch replaces a re-dated report). `quality` is that of the providers that wrote the rows (`official` for `eodhd` and `alphavantage`, `unofficial` for `nasdaq`).
 **The EODHD earnings-calendar format is unverified** against the real API from this repo (tolerant parser; see `docs/datafeeder.md`).
 
 ### GET /v1/earnings/calendar
 
-All stored earnings calendar rows across all symbols for `from..to` (both required, `YYYY-MM-DD`, `to` at most `from` + 93 days; optional `limit` 1-5000, default 5000), ordered by `(report_date, symbol)`. Used by the Stage-1 earnings calendar filter. `truncated` is true when the window holds more rows than `limit` (the latest dates are the ones left out).
+All stored earnings calendar rows across all symbols for `from..to` (both required, `YYYY-MM-DD`, `to` at most `from` + 93 days; optional `limit` 1-5000, default 5000), ordered by `(report_date, symbol)`. Used by the Stage-1 earnings calendar filter. `truncated` is true when the window holds more rows than `limit` (the latest dates are the ones left out). `confirmed` is false for a row the latest successful collection did not confirm (still stored at its old date; the earnings filter leaves it out), and `moved_to` is then the new date when known (else `null`).
 
 ```json
 {"as_of": "...", "provider": "datafeeder", "quality": "unofficial",
  "from": "2026-11-25", "to": "2026-12-16", "providers": ["alphavantage"], "count": 1, "truncated": false,
  "items": [{"symbol": "AAPL", "report_date": "2026-12-03", "period_end": "2026-10-31", "timing": "after_market",
             "estimate": 2.35, "actual": null, "currency": "USD", "market_cap": 3400000000000.0, "num_estimates": 18,
-            "provider": "alphavantage", "fetched_at": "2026-11-25T12:00:00.000000Z"}]}
+            "provider": "alphavantage", "fetched_at": "2026-11-25T12:00:00.000000Z", "confirmed": true, "moved_to": null}]}
 ```
 
 ### GET /v1/levels
