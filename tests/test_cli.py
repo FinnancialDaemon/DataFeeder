@@ -280,3 +280,60 @@ def test_watch_accepts_cboe_index_symbols(inst):
     assert stored(inst, settings.stored_watch) == ["NVDA", "_VIX"]
     for bad in ("_", "__X", "_VIX/x", "_ABCDEFG"):
         assert cli(inst, "watch", "add", bad)[0] == 2, bad
+
+
+# ---- token CLI convention: rotate --file, audit --user --json -----------------------------------------------------------
+def test_tokens_rotate_file_writes_only_the_file(inst, tmp_path):
+    cli(inst, "tokens", "create", "ann.datafeeder")
+    path = tmp_path / "new.token"
+    code, out = cli(inst, "tokens", "rotate", "ann.datafeeder", "--grace", "1h", "--file", str(path))
+    assert code == 0 and out.strip() == str(path) and "df_" not in out
+    assert path.read_text().startswith("df_") and (path.stat().st_mode & 0o777) == 0o600
+
+
+def test_tokens_rotate_file_refusals_commit_nothing(inst, tmp_path):
+    _, first = cli(inst, "tokens", "create", "ann.datafeeder")
+    first = first.splitlines()[0]
+    existing = tmp_path / "there"
+    existing.write_text("keep")
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "target")
+    for target in (str(existing), str(link), ""):
+        code, out = cli(inst, "tokens", "rotate", "ann.datafeeder", "--file", target)
+        assert code == 1 and "df_" not in out
+    assert existing.read_text() == "keep" and not (tmp_path / "target").exists()
+    code, out = cli(inst, "tokens", "rotate", "ann.datafeeder", "--grace", "2d", "--file", str(tmp_path / "x"))
+    assert code == 1 and not (tmp_path / "x").exists()
+    from datafeeder.auth import AuthStore
+    a = AuthStore(inst.auth_db, FakeClock())
+    assert a.verify(first)                      # no rotation was committed: the first secret still works
+    a.close()
+
+
+def test_tokens_rotate_file_failed_write_rolls_back(inst, tmp_path):
+    _, first = cli(inst, "tokens", "create", "ann.datafeeder")
+    first = first.splitlines()[0]
+    (tmp_path / "afile").write_text("x")
+    code, out = cli(inst, "tokens", "rotate", "ann.datafeeder", "--file", str(tmp_path / "afile" / "f"))
+    assert code == 1
+    code, out = cli(inst, "tokens", "audit", "--user", "ann", "--json")
+    assert json.loads(out)[0]["name"] == "ann.datafeeder"
+    from datafeeder.auth import AuthStore
+    a = AuthStore(inst.auth_db, FakeClock())
+    assert a.verify(first) and not [r for r in a.audit() if r.event == "rotate"]
+    a.close()
+
+
+def test_tokens_audit_user_json(inst):
+    cli(inst, "tokens", "create", "ann.datafeeder")
+    cli(inst, "tokens", "create", "ann.hub")
+    cli(inst, "tokens", "create", "bob.datafeeder")
+    code, out = cli(inst, "tokens", "audit", "--user", "ann", "--json")
+    rows = json.loads(out)
+    assert code == 0 and [r["name"] for r in rows] == ["ann.datafeeder", "ann.hub"]
+    assert set(rows[0]) == {"name", "status", "expires", "calls", "last_used"}
+    assert rows[0]["status"] == "active" and rows[0]["calls"] == 0 and rows[0]["last_used"] is None
+    assert "secret" not in out and "hash" not in out and "df_" not in out
+    assert json.loads(cli(inst, "tokens", "audit", "--user", "nobody", "--json")[1]) == []
+    assert cli(inst, "tokens", "audit", "--user", "Bad Name", "--json")[0] != 0
+    assert cli(inst, "tokens", "audit", "--json")[0] != 0                      # --json needs --user

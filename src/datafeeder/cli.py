@@ -31,7 +31,7 @@
     quote SYMBOL                                     the last stored quote
     sink set --url URL --token-file PATH|off [--discard]|status|test   (generic event sink, default off; loopback http only)
     status
-    tokens create NAME [--ttl 30d] [--file PATH]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
+    tokens create NAME [--ttl 30d] [--file PATH]|list|revoke NAME|rotate NAME [--grace 1h] [--file PATH]|audit [--failed]|audit --user NAME --json
     db status|use sqlite|postgres|test|prepare|migrate   storage backend (PostgreSQL default, SQLite explicit opt-in)
     mcp                                              MCP tool server on stdio for agents (needs the [mcp] extra)
 
@@ -42,6 +42,7 @@ active only when the user enables it, with an interval the user gives (there is 
 through `out`.
 """
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -1216,6 +1217,33 @@ def _mcp(args, instance):
 
 
 # ---- tokens ---------------------------------------------------------------------------------------------------
+def _rotate_to_file(auth, selector, grace, file_arg):
+    """Rotate and write the new secret only to a new file (mode 600, never overwritten, never through a symlink),
+    inside the rotation's transaction: a failed write commits nothing."""
+    if not file_arg or not file_arg.strip():
+        raise ValueError("--file needs a path")
+    path = Path(file_arg).expanduser()
+    if path.is_symlink() or path.exists():
+        raise ValueError(f"{path} already exists; choose a new file")
+    created = []
+
+    def deliver(token):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        created.append(True)
+        with os.fdopen(fd, "w") as f:
+            f.write(token + "\n")
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        auth.rotate(selector, grace, deliver=deliver)
+    except BaseException as e:
+        if created:
+            path.unlink(missing_ok=True)       # the write happened but the commit did not
+        if isinstance(e, OSError):
+            raise ValueError(f"cannot write {path}: {e.strerror or e}; nothing was rotated") from None
+        raise
+
+
 def _tokens(args, instance, clock, out):
     store = dbconfig.open_store(instance, clock) if dbconfig.resolve(instance).kind == "postgres" else None
     auth = dbconfig.open_auth(instance, store, clock) if store else AuthStore(instance.auth_db, clock)
@@ -1243,8 +1271,19 @@ def _tokens(args, instance, clock, out):
         elif cmd == "revoke":
             out(f"revoked {auth.revoke(args.name)}")
         elif cmd == "rotate":
-            _, token = auth.rotate(args.name, parse_ttl(args.grace) if args.grace else timedelta(0))
-            out(token)
+            grace = parse_ttl(args.grace) if args.grace else timedelta(0)
+            if args.file is None:
+                _, token = auth.rotate(args.name, grace)
+                out(token)
+            else:
+                _rotate_to_file(auth, args.name, grace, args.file)
+                out(str(Path(args.file).expanduser()))
+        elif args.json:
+            if not args.user:
+                raise ValueError("--json needs --user NAME")
+            out(json.dumps(auth.user_tokens(args.user)))
+        elif args.user:
+            raise ValueError("--user is only for --json")
         else:
             for r in auth.audit(failed_only=args.failed, limit=args.limit):
                 out(f"{r.at:%Y-%m-%d %H:%M:%S} {r.event:8} {'ok ' if r.ok else 'DENY'} {r.name or '-':16} {r.detail}")
@@ -1484,8 +1523,11 @@ def build_parser():
     tr = ts.add_parser("rotate", help="new secret for an existing token")
     tr.add_argument("name")
     tr.add_argument("--grace", help="keep the old secret valid for this long, for example 1h (maximum 1d)")
+    tr.add_argument("--file", help="write the new secret to this new file (mode 600) instead of printing it; prints the path")
     ta = ts.add_parser("audit", help="the token audit log")
     ta.add_argument("--failed", action="store_true")
+    ta.add_argument("--user", help="with --json: this user's tokens (NAME or NAME.service)")
+    ta.add_argument("--json", action="store_true", help="print the user's tokens as a JSON list (never a secret or hash)")
     ta.add_argument("--limit", type=int, default=50)
     return p
 
