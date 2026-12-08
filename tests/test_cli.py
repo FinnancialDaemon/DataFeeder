@@ -1,6 +1,7 @@
 """The `datafeeder` command line, with a fake fetcher (no network)."""
 import inspect
 import json
+import os
 import sqlite3
 
 import pytest
@@ -337,3 +338,114 @@ def test_tokens_audit_user_json(inst):
     assert json.loads(cli(inst, "tokens", "audit", "--user", "nobody", "--json")[1]) == []
     assert cli(inst, "tokens", "audit", "--user", "Bad Name", "--json")[0] != 0
     assert cli(inst, "tokens", "audit", "--json")[0] != 0                      # --json needs --user
+
+
+# ---- hardening of --file and audit flags --------------------------------------------------------------------------------
+def _real(tmp_path):
+    return tmp_path.resolve()
+
+
+def test_rotate_file_refuses_dotdot_and_symlinked_ancestors(inst, tmp_path):
+    base = _real(tmp_path)
+    cli(inst, "tokens", "create", "ann.datafeeder")
+    (base / "real").mkdir()
+    (base / "ln").symlink_to(base / "real")
+    for bad in (str(base / "real" / ".." / "f"), str(base / "ln" / "f"), str(base / "ln" / "sub" / "f")):
+        code, out = cli(inst, "tokens", "rotate", "ann.datafeeder", "--file", bad)
+        assert code == 1 and "df_" not in out
+    assert not (base / "real" / "f").exists() and not (base / "real" / "sub").exists()
+
+
+def test_rotate_file_new_parents_are_0700_and_file_is_fsynced(inst, tmp_path, monkeypatch):
+    base = _real(tmp_path)
+    cli(inst, "tokens", "create", "ann.datafeeder")
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+    old = os.umask(0)
+    try:
+        code, _ = cli(inst, "tokens", "rotate", "ann.datafeeder", "--file", str(base / "a" / "b" / "f"))
+    finally:
+        os.umask(old)
+    assert code == 0 and synced
+    for d in (base / "a", base / "a" / "b"):
+        assert (d.stat().st_mode & 0o777) == 0o700
+
+
+def _rotate_with(inst, tmp_path, monkeypatch, fake):
+    from datafeeder.auth import AuthStore
+    cli(inst, "tokens", "create", "ann.datafeeder")
+    real = AuthStore.rotate
+    monkeypatch.setattr(AuthStore, "rotate", lambda self, sel, grace=None, deliver=None: fake(real, self, sel, grace, deliver))
+    path = _real(tmp_path) / "out.token"
+    return cli(inst, "tokens", "rotate", "ann.datafeeder", "--file", str(path)), path
+
+
+def test_rotate_file_unlinked_when_commit_failed_and_old_secret_still_live(inst, tmp_path, monkeypatch):
+    def fake(real, self, sel, grace, deliver):
+        deliver("df_" + "0" * 16 + "_" + "0" * 64)
+        raise RuntimeError("commit failed")                  # nothing was changed in the database
+    with pytest.raises(RuntimeError):
+        _rotate_with(inst, tmp_path, monkeypatch, fake)
+    assert not (_real(tmp_path) / "out.token").exists()
+
+
+def test_rotate_file_kept_when_commit_outcome_is_unknown_and_secret_changed(inst, tmp_path, monkeypatch):
+    def fake(real, self, sel, grace, deliver):
+        result = real(self, sel, grace, deliver)             # committed ...
+        raise RuntimeError("connection lost")                # ... then an error
+    (code, out), path = _rotate_with(inst, tmp_path, monkeypatch, fake)
+    assert code == 1 and path.exists() and "kept" in out and str(path) in out and "df_" not in out
+
+
+def test_rotate_file_unlinked_when_the_write_itself_fails_and_foreign_file_untouched(inst, tmp_path, monkeypatch):
+    def fake(real, self, sel, grace, deliver):
+        path = _real(tmp_path) / "out.token"
+        path.write_text("other process")                     # appears after our pre-check: O_EXCL must fail
+        deliver("x")
+    (code, out), path = _rotate_with(inst, tmp_path, monkeypatch, fake)
+    assert code == 1 and path.read_text() == "other process"
+
+
+def test_audit_json_rejects_failed_and_limit(inst):
+    for extra in (["--failed"], ["--limit", "5"]):
+        code, out = cli(inst, "tokens", "audit", "--user", "ann", "--json", *extra)
+        assert code == 2 and "usage" in out
+
+
+def test_create_file_same_path_hardening(inst, tmp_path, monkeypatch):
+    base = _real(tmp_path)
+    (base / "real").mkdir()
+    (base / "ln").symlink_to(base / "real")
+    for bad in (str(base / "real" / ".." / "f"), str(base / "ln" / "f"), ""):
+        code, out = cli(inst, "tokens", "create", "ann.datafeeder", "--file", bad)
+        assert code == 1 and "df_" not in out
+    assert "ann" not in cli(inst, "tokens", "list")[1]
+    old = os.umask(0)
+    try:
+        code, out = cli(inst, "tokens", "create", "ann.datafeeder", "--file", str(base / "a" / "b" / "f"))
+    finally:
+        os.umask(old)
+    assert code == 0 and (base / "a").stat().st_mode & 0o777 == 0o700 and (base / "a" / "b" / "f").stat().st_mode & 0o777 == 0o600
+
+
+def test_create_file_write_failure_creates_no_token_and_foreign_file_untouched(inst, tmp_path):
+    base = _real(tmp_path)
+    (base / "afile").write_text("x")
+    code, out = cli(inst, "tokens", "create", "ann.datafeeder", "--file", str(base / "afile" / "f"))
+    assert code == 1 and "ann" not in cli(inst, "tokens", "list")[1]
+    code, out = cli(inst, "tokens", "create", "ann.datafeeder", "--file", str(base / "afile"))
+    assert code == 1 and (base / "afile").read_text() == "x" and "ann" not in cli(inst, "tokens", "list")[1]
+
+
+def test_create_file_kept_when_outcome_unknown(inst, tmp_path, monkeypatch):
+    from datafeeder.auth import AuthStore
+    real = AuthStore.create
+
+    def fake(self, name, scopes=("read",), ttl=None, deliver=None):
+        real(self, name, scopes, ttl, deliver)
+        raise RuntimeError("connection lost")
+    monkeypatch.setattr(AuthStore, "create", fake)
+    path = _real(tmp_path) / "c.token"
+    code, out = cli(inst, "tokens", "create", "ann.datafeeder", "--file", str(path))
+    assert code == 1 and path.exists() and "kept" in out

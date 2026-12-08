@@ -182,7 +182,7 @@ class AuthStore:
         return row
 
     # ---- operations ----------------------------------------------------------------------
-    def create(self, name, scopes=("read",), ttl=None):
+    def create(self, name, scopes=("read",), ttl=None, deliver=None):
         """Create a token. Returns (id, token_string); the string is shown once and never stored."""
         def deny(message):
             self._deny("create", message, name=name)
@@ -212,6 +212,8 @@ class AuthStore:
                                  "VALUES (?,?,?,?,?,?)",
                                  (token_id, name, json.dumps(scopes), _sha(secret), _ts(now), _ts(now + ttl)))
                 self._audit("create", token_id=token_id, name=name, detail=f"scopes={','.join(scopes)} ttl={ttl}")
+                if deliver is not None:
+                    deliver(f"df_{token_id}_{secret}")
         except self._integrity:  # another process created the same name between our check and insert
             deny(f"an active token named {name!r} exists; revoke or rotate it first")
         return token_id, f"df_{token_id}_{secret}"
@@ -304,6 +306,10 @@ class AuthStore:
             self._db.execute("UPDATE tokens SET revoked_at=? WHERE id=?", (_ts(self._now()), row["id"]))
             self._audit("revoke", token_id=row["id"], name=row["name"])
         return row["id"]
+
+    def secret_marker(self, selector):
+        """An opaque marker of the live secret (its hash), for the caller to compare before and after a rotation. Never shown."""
+        return self._get(selector)["secret_hash"]
 
     def user_tokens(self, user):
         """The tokens of one user (`<user>` or `<user>.<service>`) as plain dicts. Never a secret or a hash."""
