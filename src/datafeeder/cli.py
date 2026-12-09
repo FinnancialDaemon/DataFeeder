@@ -1293,7 +1293,7 @@ def _rotate_to_file(auth, selector, grace, file_arg):
 
 def _create_to_file(auth, name, scopes, ttl, file_arg):
     active = lambda: any(t.name == name and t.revoked_at is None for t in auth.list())
-    return _token_to_file(file_arg, lambda deliver: auth.create(name, scopes, ttl, deliver=deliver), active)
+    return _token_to_file(file_arg, lambda deliver: auth.create(name, scopes, ttl=ttl, deliver=deliver), active)
 
 
 def _tokens(args, instance, clock, out):
@@ -1309,7 +1309,7 @@ def _tokens(args, instance, clock, out):
                 _create_to_file(auth, args.name, args.scopes, args.ttl, args.file)
                 out(f"token {args.name} written to {Path(args.file).expanduser()} (mode 600); it is not shown")
             else:
-                _, token = auth.create(args.name, args.scopes, args.ttl)
+                _, token = auth.create(args.name, args.scopes, ttl=args.ttl)
                 out(token)
                 out("this is the only time the token is shown; give it to the reader as a Bearer token", )
         elif cmd == "list":

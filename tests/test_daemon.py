@@ -114,7 +114,7 @@ def test_an_enabled_provider_is_collected_without_restart_and_served(inst):
         other.close()
         from datafeeder.auth import AuthStore
         a = AuthStore(inst.auth_db, SystemClock())
-        token = a.create("t", ["read"])[1]
+        token = a.create("t", ["read"], ttl="30d")[1]
         a.close()
         deadline = time.time() + 10
         body = {}

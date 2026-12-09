@@ -307,7 +307,7 @@ def api(store, tmp_path):
     clock = store.clock = FakeClock(MON_MORNING)
     auth_db = tmp_path / "auth.db"
     a = AuthStore(auth_db, clock)
-    token = a.create("reader", ["read"])[1]
+    token = a.create("reader", ["read"], ttl="30d")[1]
     a.close()
     app = FeederApp(FeederContext(store, auth_db, clock))
 

@@ -71,7 +71,7 @@ Delete `.venv` (and the repo if you like) and the data home (`~/.datafeeder`, or
 - A reader such as the trading system calls the REST API (`docs/datafeeder_api.md`) with the token as a Bearer header.
   Create the token with `--token-file PATH`, keep the file outside any repo, and let the reader read the file at run time:
   `curl -H "Authorization: Bearer $(cat ~/.datafeeder/secrets/datafeeder.token)" http://127.0.0.1:8703/v1/bars/NVDA?limit=20`.
-  Tokens expire (30 days by default, 90 at most): renew with `datafeeder tokens rotate NAME`.
+  Tokens expire (`--ttl` is required, 90 days at most): renew with `datafeeder tokens rotate NAME`.
 
 ## PostgreSQL by hand
 

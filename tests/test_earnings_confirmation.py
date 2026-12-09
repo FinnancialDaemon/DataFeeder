@@ -238,7 +238,7 @@ def test_the_api_and_the_cli_say_which_rows_are_unconfirmed(store, clock, tmp_pa
     run_av(store, clock, av_line("CNCL", "2026-12-10"), av_line("KEEP", "2026-12-10"))
     run_av(store, clock, av_line("KEEP", "2026-12-10"))
     auth = AuthStore(tmp_path / "auth.db", clock)
-    secret = auth.create("reader", ["read"])[1]
+    secret = auth.create("reader", ["read"], ttl="30d")[1]
     auth.close()
     app = df_api.FeederApp(df_api.FeederContext(store, tmp_path / "auth.db", clock))
     hdr = {"Authorization": f"Bearer {secret}"}
@@ -275,7 +275,7 @@ def test_cli_collect_reports_the_marks_and_show_names_them(temp_home, clock):
 # ---- the next report, labelled (decided 2026-11-30): still shown, never as confirmed, with the new date when it is known ----
 def reader(store, clock, tmp_path):
     auth = AuthStore(tmp_path / "auth.db", clock)
-    secret = auth.create("reader", ["read"])[1]
+    secret = auth.create("reader", ["read"], ttl="30d")[1]
     auth.close()
     app = df_api.FeederApp(df_api.FeederContext(store, tmp_path / "auth.db", clock))
     hdr = {"Authorization": f"Bearer {secret}"}

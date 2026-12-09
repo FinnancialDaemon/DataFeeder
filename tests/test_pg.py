@@ -243,7 +243,7 @@ def _fill(inst):
     s.earnings_write([er], "eodhd")
     s.earnings_write([dict(er, report_date="2026-02-03")], "eodhd")             # moved: earnings_log has new, new, moved
     auth = AuthStore(inst.auth_db, clock)
-    _, token = auth.create("reader")
+    _, token = auth.create("reader", ttl="30d")
     auth.verify(token, "read")
     auth.close()
     s.close()

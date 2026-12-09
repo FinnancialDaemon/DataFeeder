@@ -378,7 +378,7 @@ class Env:
         self.store = MarketStore(tmp_path / "market.db", self.clock)
         self.auth_db = tmp_path / "auth.db"
         a = AuthStore(self.auth_db, self.clock)
-        self.token = a.create("reader", ["read"])[1]
+        self.token = a.create("reader", ["read"], ttl="30d")[1]
         a.close()
         self.app = FeederApp(FeederContext(self.store, self.auth_db, self.clock))
         enable_cboe(self.store)
