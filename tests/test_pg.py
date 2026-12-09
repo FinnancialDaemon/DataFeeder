@@ -143,7 +143,7 @@ def test_collect_once_refuses_while_another_collector_holds_the_lock(pg):
 # ---- tokens live in the same Postgres ----------------------------------------------------------------------------------
 def test_tokens_cli_uses_postgres_and_never_leaks_the_secret(pg, tmp_path):
     f = tmp_path / "t.token"
-    code, text = cli(pg, "tokens", "create", "reader", "--file", str(f))
+    code, text = cli(pg, "tokens", "create", "reader", "--ttl", "30d", "--file", str(f))
     token = f.read_text().strip()
     assert code == 0 and token not in text
     assert not pg.auth_db.exists()                                      # no SQLite token file on this backend
@@ -336,7 +336,7 @@ def test_migrate_without_a_source_database_says_so(pg):
 def test_daemon_serves_bars_from_postgres_and_a_second_daemon_refuses(pg, tmp_path):
     from test_daemon import Fetcher, Running
     f = tmp_path / "t.token"
-    assert cli(pg, "tokens", "create", "reader", "--file", str(f), clock=SystemClock())[0] == 0
+    assert cli(pg, "tokens", "create", "reader", "--ttl", "30d", "--file", str(f), clock=SystemClock())[0] == 0
     token = f.read_text().strip()
     store = dbconfig.open_store(pg, FakeClock())
     store.append_bars("AAA", "1d", [bar("2026-01-02"), bar("2026-01-05", 11)])

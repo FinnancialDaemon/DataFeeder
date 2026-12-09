@@ -31,7 +31,7 @@
     quote SYMBOL                                     the last stored quote
     sink set --url URL --token-file PATH|off [--discard]|status|test   (generic event sink, default off; loopback http only)
     status
-    tokens create NAME [--ttl 30d] [--file PATH]|list|revoke NAME|rotate NAME [--grace 1h] [--file PATH]|audit [--failed]|audit --user NAME --json
+    tokens create NAME --ttl 30d [--file PATH]|list|revoke NAME|rotate NAME [--grace 1h] [--file PATH]|audit [--failed]|audit --user NAME --json
     db status|use sqlite|postgres|test|prepare|migrate   storage backend (PostgreSQL default, SQLite explicit opt-in)
     mcp                                              MCP tool server on stdio for agents (needs the [mcp] extra)
 
@@ -1212,7 +1212,7 @@ def _mcp(args, instance):
         print("error: the mcp package is not installed; run: pip install -e '.[mcp]'", file=sys.stderr)
         return 1
     except SystemExit as e:
-        print(f"error: {e}; create one with: datafeeder tokens create mcp --file {token_file}", file=sys.stderr)
+        print(f"error: {e}; create one with: datafeeder tokens create mcp --ttl 30d --file {token_file}", file=sys.stderr)
         return 1
 
 
@@ -1302,6 +1302,9 @@ def _tokens(args, instance, clock, out):
     try:
         cmd = args.tokens_cmd
         if cmd == "create":
+            if args.ttl is None:
+                out("usage error: tokens create needs --ttl (for example --ttl 30d, maximum 90d)")
+                return 2
             if args.file is not None:
                 _create_to_file(auth, args.name, args.scopes, args.ttl, args.file)
                 out(f"token {args.name} written to {Path(args.file).expanduser()} (mode 600); it is not shown")
@@ -1564,7 +1567,7 @@ def build_parser():
     tc = ts.add_parser("create", help="create a token (shown once)")
     tc.add_argument("name")
     tc.add_argument("--scopes", default="read", help="comma list; the only scope is read")
-    tc.add_argument("--ttl", help="for example 30d (default 30d, maximum 90d)")
+    tc.add_argument("--ttl", help="required, for example 30d (maximum 90d)")
     tc.add_argument("--file", help="write the token to this new file (mode 600) instead of printing it")
     ts.add_parser("list")
     ts.add_parser("revoke").add_argument("name")

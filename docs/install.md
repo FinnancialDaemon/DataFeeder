@@ -46,7 +46,7 @@ the run with a message and no partial change.
 | `--enable-provider NAME:SECONDS[:BACKFILL_DAYS]` * | `providers enable NAME [--interval SECONDS] [--backfill-days N]` |
 | `--watch SYMBOL` * | `watch add SYMBOL` |
 | `--contact EMAIL` | `contact set EMAIL` |
-| `--token-file [PATH]`, `--token-name NAME` | `tokens create NAME --file PATH`; name default `trading`, path default `<home>/secrets/datafeeder.token`; an existing file is never overwritten (the step is skipped with a message) |
+| `--token-file [PATH]`, `--token-name NAME` | `tokens create NAME --ttl 30d --file PATH`; name default `trading`, path default `<home>/secrets/datafeeder.token`; an existing file is never overwritten (the step is skipped with a message) |
 | `--start` | `start`, then checks `GET /v1/health` |
 | `--register-mcp` / `--register-mcp-run` | prints `claude mcp add datafeeder -- <abs>/.venv/bin/datafeeder [--home .. --instance ..] mcp --token-file PATH`; the `-run` form also executes it when `claude` is on PATH |
 | `--collect-once` | `collect once`: **the only step that uses the network** (explicit flag, or a `y` in interactive mode) |
