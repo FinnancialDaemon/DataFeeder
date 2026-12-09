@@ -1297,14 +1297,14 @@ def _create_to_file(auth, name, scopes, ttl, file_arg):
 
 
 def _tokens(args, instance, clock, out):
+    if args.tokens_cmd == "create" and args.ttl is None:
+        out("usage error: tokens create needs --ttl (for example --ttl 30d, maximum 90d)")
+        return 2
     store = dbconfig.open_store(instance, clock) if dbconfig.resolve(instance).kind == "postgres" else None
     auth = dbconfig.open_auth(instance, store, clock) if store else AuthStore(instance.auth_db, clock)
     try:
         cmd = args.tokens_cmd
         if cmd == "create":
-            if args.ttl is None:
-                out("usage error: tokens create needs --ttl (for example --ttl 30d, maximum 90d)")
-                return 2
             if args.file is not None:
                 _create_to_file(auth, args.name, args.scopes, args.ttl, args.file)
                 out(f"token {args.name} written to {Path(args.file).expanduser()} (mode 600); it is not shown")
