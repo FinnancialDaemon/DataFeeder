@@ -107,3 +107,9 @@ def test_create_requires_ttl_no_library_default(env):
     with pytest.raises(AuthError):
         a.create("x", ttl=None)
     assert not hasattr(__import__("datafeeder.auth", fromlist=["x"]), "DEFAULT_TTL")
+
+
+def test_ttl_none_says_ttl_is_required(env):
+    _, a = env
+    with pytest.raises(AuthError, match="ttl is required"):
+        a.create("x", ttl=None)

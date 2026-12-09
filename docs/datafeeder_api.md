@@ -28,7 +28,7 @@ A caller should not use a proxy for loopback.
 Send `Authorization: Bearer <token>`. Tokens belong to datafeeder (`datafeeder-auth.db`, mode 600): made by the person at
 the machine with `datafeeder tokens create NAME --ttl 30d [--file PATH]` (shown once, or written to a mode-600 file), managed
 with `tokens list|revoke|rotate|audit`. Shape `df_<id>_<secret>`; only a SHA-256 of the secret is stored. The only scope is
-`read`; prices are not untrusted text. Maximum lifetime 90 days (default 30). No network route makes a token.
+`read`; prices are not untrusted text. Maximum lifetime 90 days; `ttl` is required (no default). No network route makes a token.
 
 | Route | Scope required |
 |---|---|
