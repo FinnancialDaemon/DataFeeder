@@ -1297,7 +1297,7 @@ def _create_to_file(auth, name, scopes, ttl, file_arg):
 
 
 def _tokens(args, instance, clock, out):
-    if args.tokens_cmd == "create" and args.ttl is None:
+    if args.tokens_cmd == "create" and not (args.ttl or "").strip():
         out("usage error: tokens create needs --ttl (for example --ttl 30d, maximum 90d)")
         return 2
     store = dbconfig.open_store(instance, clock) if dbconfig.resolve(instance).kind == "postgres" else None

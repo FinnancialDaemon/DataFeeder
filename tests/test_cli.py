@@ -213,6 +213,9 @@ def test_tokens_create_requires_ttl(inst):
         assert code != 0 and "--ttl" in out and len(out.strip().splitlines()) == 1
     assert not inst.auth_db.exists()                                                       # a usage error never opens storage
     assert "nottl" not in cli(inst, "tokens", "list")[1] and not (inst.home / "secrets" / "n.token").exists()
+    for blank in ("", "  "):                                                                # blank is the same usage error, no storage
+        code, out = cli(inst, "tokens", "create", "nottl", "--ttl", blank)
+        assert code == 2 and "--ttl" in out
     assert cli(inst, "tokens", "create", "nottl", "--ttl", "91d")[0] == 1                      # the 90 day maximum stays
     assert cli(inst, "tokens", "create", "nottl", "--ttl", "90d")[0] == 0
 
