@@ -69,6 +69,7 @@ Its sibling is NewsFeeder (`~/FinnancialDaemon/NewsFeeder`, news only); same str
 - **Event sink rules (tested, `tests/test_sink.py`):** facts are queued inside the transaction that writes the item (bars, splits, provider-health transitions) and only while the sink is on; the drain thread never holds the store lock during network I/O and never blocks ingestion; the outbox is capped (10,000; newest dropped, counted, shown in `status`); payload keys are exactly the receiver's registry keys. Do not add publishing anywhere else.
 - **Index symbols (2026-11-18):** `fetch.SYMBOL_RE` also accepts Cboe indices `_` + 1-6 letters (`_VIX`); zero volume kept, zero bid/ask stored as none; USTECH/NDX not on Cboe, no mapping. Not yet run against the real daemon.
 - Keep `docs/datafeeder_api.md` in sync with `api.py`; every change ships with tests.
+- **Token CLI convention (v2.1):** `tokens rotate SELECTOR --grace D --file PATH` writes the new secret only to PATH (mode 600, new file, no symlink, empty PATH refused, prints only the path; written inside the rotation transaction, so a failed write commits nothing; selector stays a token name or id). `tokens audit --user NAME --json` prints a JSON list of that user's tokens (`NAME` or `NAME.service`: name, status, expires, calls, last_used), never a secret or hash. Without the new flags both behave as before. Tests: `tests/test_cli.py`.
 
 ## Working style
 Short, decision-oriented answers with a recommended option; say what was not verified. Do not commit or push unless asked.

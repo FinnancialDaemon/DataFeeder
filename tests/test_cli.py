@@ -1,6 +1,7 @@
 """The `datafeeder` command line, with a fake fetcher (no network)."""
 import inspect
 import json
+import os
 import sqlite3
 
 import pytest
@@ -191,13 +192,13 @@ def test_cli_places_no_orders():
 
 
 def test_tokens_create_list_rotate_revoke_audit(inst):
-    code, text = cli(inst, "tokens", "create", "analyst")
+    code, text = cli(inst, "tokens", "create", "analyst", "--ttl", "30d")
     token = text.splitlines()[0]
     assert code == 0 and token.startswith("df_")
     assert "analyst" in cli(inst, "tokens", "list")[1] and token not in cli(inst, "tokens", "list")[1]
     assert "scopes=read" in cli(inst, "tokens", "list")[1]
-    assert cli(inst, "tokens", "create", "analyst")[0] == 1                           # active name exists
-    assert cli(inst, "tokens", "create", "x", "--scopes", "read:untrusted")[0] == 1   # not a datafeeder scope
+    assert cli(inst, "tokens", "create", "analyst", "--ttl", "30d")[0] == 1                           # active name exists
+    assert cli(inst, "tokens", "create", "x", "--ttl", "30d", "--scopes", "read:untrusted")[0] == 1   # not a datafeeder scope
     code, text = cli(inst, "tokens", "rotate", "analyst")
     assert code == 0 and text.splitlines()[0] != token and text.startswith("df_")
     assert cli(inst, "tokens", "revoke", "analyst")[0] == 0
@@ -206,14 +207,26 @@ def test_tokens_create_list_rotate_revoke_audit(inst):
     assert (inst.auth_db.stat().st_mode & 0o777) == 0o600
 
 
+def test_tokens_create_requires_ttl(inst):
+    for extra in ([], ["--file", str(inst.home / "secrets" / "n.token")]):
+        code, out = cli(inst, "tokens", "create", "nottl", *extra)
+        assert code != 0 and "--ttl" in out and len(out.strip().splitlines()) == 1
+    assert not inst.auth_db.exists()                                                       # a usage error never opens storage
+    assert "nottl" not in cli(inst, "tokens", "list")[1] and not (inst.home / "secrets" / "n.token").exists()
+    for blank in ("", "  "):                                                                # blank is the same usage error, no storage
+        code, out = cli(inst, "tokens", "create", "nottl", "--ttl", blank)
+        assert code == 2 and "--ttl" in out
+    assert cli(inst, "tokens", "create", "nottl", "--ttl", "91d")[0] == 1                      # the 90 day maximum stays
+    assert cli(inst, "tokens", "create", "nottl", "--ttl", "90d")[0] == 0
+
 def test_tokens_create_file_writes_mode_600_and_prints_no_token(inst):
     path = inst.home / "secrets" / "mcp.token"
-    code, out = cli(inst, "tokens", "create", "mcp", "--file", str(path))
+    code, out = cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(path))
     assert code == 0 and "df_" not in out and str(path) in out
     token = path.read_text().strip()
     assert token.startswith("df_") and len(token.split()) == 1
     assert (path.stat().st_mode & 0o777) == 0o600
-    code, out = cli(inst, "tokens", "create", "mcp2", "--file", str(path))            # never overwrites
+    code, out = cli(inst, "tokens", "create", "mcp2", "--ttl", "30d", "--file", str(path))            # never overwrites
     assert code == 1 and "already exists" in out
     assert path.read_text().strip() == token
     code, out = cli(inst, "tokens", "list")
@@ -280,3 +293,171 @@ def test_watch_accepts_cboe_index_symbols(inst):
     assert stored(inst, settings.stored_watch) == ["NVDA", "_VIX"]
     for bad in ("_", "__X", "_VIX/x", "_ABCDEFG"):
         assert cli(inst, "watch", "add", bad)[0] == 2, bad
+
+
+# ---- token CLI convention: rotate --file, audit --user --json -----------------------------------------------------------
+def test_tokens_rotate_file_writes_only_the_file(inst, tmp_path):
+    cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d")
+    path = tmp_path / "new.token"
+    code, out = cli(inst, "tokens", "rotate", "ann.datafeeder", "--grace", "1h", "--file", str(path))
+    assert code == 0 and out.strip() == str(path) and "df_" not in out
+    assert path.read_text().startswith("df_") and (path.stat().st_mode & 0o777) == 0o600
+
+
+def test_tokens_rotate_file_refusals_commit_nothing(inst, tmp_path):
+    _, first = cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d")
+    first = first.splitlines()[0]
+    existing = tmp_path / "there"
+    existing.write_text("keep")
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "target")
+    for target in (str(existing), str(link), ""):
+        code, out = cli(inst, "tokens", "rotate", "ann.datafeeder", "--file", target)
+        assert code == 1 and "df_" not in out
+    assert existing.read_text() == "keep" and not (tmp_path / "target").exists()
+    code, out = cli(inst, "tokens", "rotate", "ann.datafeeder", "--grace", "2d", "--file", str(tmp_path / "x"))
+    assert code == 1 and not (tmp_path / "x").exists()
+    from datafeeder.auth import AuthStore
+    a = AuthStore(inst.auth_db, FakeClock())
+    assert a.verify(first)                      # no rotation was committed: the first secret still works
+    a.close()
+
+
+def test_tokens_rotate_file_failed_write_rolls_back(inst, tmp_path):
+    _, first = cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d")
+    first = first.splitlines()[0]
+    (tmp_path / "afile").write_text("x")
+    code, out = cli(inst, "tokens", "rotate", "ann.datafeeder", "--file", str(tmp_path / "afile" / "f"))
+    assert code == 1
+    code, out = cli(inst, "tokens", "audit", "--user", "ann", "--json")
+    assert json.loads(out)[0]["name"] == "ann.datafeeder"
+    from datafeeder.auth import AuthStore
+    a = AuthStore(inst.auth_db, FakeClock())
+    assert a.verify(first) and not [r for r in a.audit() if r.event == "rotate"]
+    a.close()
+
+
+def test_tokens_audit_user_json(inst):
+    cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d")
+    cli(inst, "tokens", "create", "ann.hub", "--ttl", "30d")
+    cli(inst, "tokens", "create", "bob.datafeeder", "--ttl", "30d")
+    code, out = cli(inst, "tokens", "audit", "--user", "ann", "--json")
+    rows = json.loads(out)
+    assert code == 0 and [r["name"] for r in rows] == ["ann.datafeeder", "ann.hub"]
+    assert set(rows[0]) == {"name", "status", "expires", "calls", "last_used"}
+    assert rows[0]["status"] == "active" and rows[0]["calls"] == 0 and rows[0]["last_used"] is None
+    assert "secret" not in out and "hash" not in out and "df_" not in out
+    assert json.loads(cli(inst, "tokens", "audit", "--user", "nobody", "--json")[1]) == []
+    assert cli(inst, "tokens", "audit", "--user", "Bad Name", "--json")[0] != 0
+    assert cli(inst, "tokens", "audit", "--json")[0] != 0                      # --json needs --user
+
+
+# ---- hardening of --file and audit flags --------------------------------------------------------------------------------
+def _real(tmp_path):
+    return tmp_path.resolve()
+
+
+def test_rotate_file_refuses_dotdot_and_symlinked_ancestors(inst, tmp_path):
+    base = _real(tmp_path)
+    cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d")
+    (base / "real").mkdir()
+    (base / "ln").symlink_to(base / "real")
+    for bad in (str(base / "real" / ".." / "f"), str(base / "ln" / "f"), str(base / "ln" / "sub" / "f")):
+        code, out = cli(inst, "tokens", "rotate", "ann.datafeeder", "--file", bad)
+        assert code == 1 and "df_" not in out
+    assert not (base / "real" / "f").exists() and not (base / "real" / "sub").exists()
+
+
+def test_rotate_file_new_parents_are_0700_and_file_is_fsynced(inst, tmp_path, monkeypatch):
+    base = _real(tmp_path)
+    cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d")
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+    old = os.umask(0)
+    try:
+        code, _ = cli(inst, "tokens", "rotate", "ann.datafeeder", "--file", str(base / "a" / "b" / "f"))
+    finally:
+        os.umask(old)
+    assert code == 0 and synced
+    for d in (base / "a", base / "a" / "b"):
+        assert (d.stat().st_mode & 0o777) == 0o700
+
+
+def _rotate_with(inst, tmp_path, monkeypatch, fake):
+    from datafeeder.auth import AuthStore
+    cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d")
+    real = AuthStore.rotate
+    monkeypatch.setattr(AuthStore, "rotate", lambda self, sel, grace=None, deliver=None: fake(real, self, sel, grace, deliver))
+    path = _real(tmp_path) / "out.token"
+    return cli(inst, "tokens", "rotate", "ann.datafeeder", "--file", str(path)), path
+
+
+def test_rotate_file_unlinked_when_commit_failed_and_old_secret_still_live(inst, tmp_path, monkeypatch):
+    def fake(real, self, sel, grace, deliver):
+        deliver("df_" + "0" * 16 + "_" + "0" * 64)
+        raise RuntimeError("commit failed")                  # nothing was changed in the database
+    with pytest.raises(RuntimeError):
+        _rotate_with(inst, tmp_path, monkeypatch, fake)
+    assert not (_real(tmp_path) / "out.token").exists()
+
+
+def test_rotate_file_kept_when_commit_outcome_is_unknown_and_secret_changed(inst, tmp_path, monkeypatch):
+    def fake(real, self, sel, grace, deliver):
+        result = real(self, sel, grace, deliver)             # committed ...
+        raise RuntimeError("connection lost")                # ... then an error
+    (code, out), path = _rotate_with(inst, tmp_path, monkeypatch, fake)
+    assert code == 1 and path.exists() and "kept" in out and str(path) in out and "df_" not in out
+
+
+def test_rotate_file_unlinked_when_the_write_itself_fails_and_foreign_file_untouched(inst, tmp_path, monkeypatch):
+    def fake(real, self, sel, grace, deliver):
+        path = _real(tmp_path) / "out.token"
+        path.write_text("other process")                     # appears after our pre-check: O_EXCL must fail
+        deliver("x")
+    (code, out), path = _rotate_with(inst, tmp_path, monkeypatch, fake)
+    assert code == 1 and path.read_text() == "other process"
+
+
+def test_audit_json_rejects_failed_and_limit(inst):
+    for extra in (["--failed"], ["--limit", "5"]):
+        code, out = cli(inst, "tokens", "audit", "--user", "ann", "--json", *extra)
+        assert code == 2 and "usage" in out
+
+
+def test_create_file_same_path_hardening(inst, tmp_path, monkeypatch):
+    base = _real(tmp_path)
+    (base / "real").mkdir()
+    (base / "ln").symlink_to(base / "real")
+    for bad in (str(base / "real" / ".." / "f"), str(base / "ln" / "f"), ""):
+        code, out = cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d", "--file", bad)
+        assert code == 1 and "df_" not in out
+    assert "ann" not in cli(inst, "tokens", "list")[1]
+    old = os.umask(0)
+    try:
+        code, out = cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d", "--file", str(base / "a" / "b" / "f"))
+    finally:
+        os.umask(old)
+    assert code == 0 and (base / "a").stat().st_mode & 0o777 == 0o700 and (base / "a" / "b" / "f").stat().st_mode & 0o777 == 0o600
+
+
+def test_create_file_write_failure_creates_no_token_and_foreign_file_untouched(inst, tmp_path):
+    base = _real(tmp_path)
+    (base / "afile").write_text("x")
+    code, out = cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d", "--file", str(base / "afile" / "f"))
+    assert code == 1 and "ann" not in cli(inst, "tokens", "list")[1]
+    code, out = cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d", "--file", str(base / "afile"))
+    assert code == 1 and (base / "afile").read_text() == "x" and "ann" not in cli(inst, "tokens", "list")[1]
+
+
+def test_create_file_kept_when_outcome_unknown(inst, tmp_path, monkeypatch):
+    from datafeeder.auth import AuthStore
+    real = AuthStore.create
+
+    def fake(self, name, scopes=("read",), *, ttl, deliver=None):
+        real(self, name, scopes, ttl=ttl, deliver=deliver)
+        raise RuntimeError("connection lost")
+    monkeypatch.setattr(AuthStore, "create", fake)
+    path = _real(tmp_path) / "c.token"
+    code, out = cli(inst, "tokens", "create", "ann.datafeeder", "--ttl", "30d", "--file", str(path))
+    assert code == 1 and path.exists() and "kept" in out

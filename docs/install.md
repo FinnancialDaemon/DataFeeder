@@ -46,7 +46,7 @@ the run with a message and no partial change.
 | `--enable-provider NAME:SECONDS[:BACKFILL_DAYS]` * | `providers enable NAME [--interval SECONDS] [--backfill-days N]` |
 | `--watch SYMBOL` * | `watch add SYMBOL` |
 | `--contact EMAIL` | `contact set EMAIL` |
-| `--token-file [PATH]`, `--token-name NAME` | `tokens create NAME --file PATH`; name default `trading`, path default `<home>/secrets/datafeeder.token`; an existing file is never overwritten (the step is skipped with a message) |
+| `--token-file [PATH]`, `--token-name NAME` | `tokens create NAME --ttl 30d --file PATH`; name default `trading`, path default `<home>/secrets/datafeeder.token`; an existing file is never overwritten (the step is skipped with a message) |
 | `--start` | `start`, then checks `GET /v1/health` |
 | `--register-mcp` / `--register-mcp-run` | prints `claude mcp add datafeeder -- <abs>/.venv/bin/datafeeder [--home .. --instance ..] mcp --token-file PATH`; the `-run` form also executes it when `claude` is on PATH |
 | `--collect-once` | `collect once`: **the only step that uses the network** (explicit flag, or a `y` in interactive mode) |
@@ -71,7 +71,7 @@ Delete `.venv` (and the repo if you like) and the data home (`~/.datafeeder`, or
 - A reader such as the trading system calls the REST API (`docs/datafeeder_api.md`) with the token as a Bearer header.
   Create the token with `--token-file PATH`, keep the file outside any repo, and let the reader read the file at run time:
   `curl -H "Authorization: Bearer $(cat ~/.datafeeder/secrets/datafeeder.token)" http://127.0.0.1:8703/v1/bars/NVDA?limit=20`.
-  Tokens expire (30 days by default, 90 at most): renew with `datafeeder tokens rotate NAME`.
+  Tokens expire (`--ttl` is required, 90 days at most): renew with `datafeeder tokens rotate NAME`.
 
 ## PostgreSQL by hand
 

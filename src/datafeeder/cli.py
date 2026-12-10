@@ -31,7 +31,7 @@
     quote SYMBOL                                     the last stored quote
     sink set --url URL --token-file PATH|off [--discard]|status|test   (generic event sink, default off; loopback http only)
     status
-    tokens create NAME [--ttl 30d] [--file PATH]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
+    tokens create NAME --ttl 30d [--file PATH]|list|revoke NAME|rotate NAME [--grace 1h] [--file PATH]|audit [--failed]|audit --user NAME --json
     db status|use sqlite|postgres|test|prepare|migrate   storage backend (PostgreSQL default, SQLite explicit opt-in)
     mcp                                              MCP tool server on stdio for agents (needs the [mcp] extra)
 
@@ -42,6 +42,7 @@ active only when the user enables it, with an interval the user gives (there is 
 through `out`.
 """
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -1211,29 +1212,104 @@ def _mcp(args, instance):
         print("error: the mcp package is not installed; run: pip install -e '.[mcp]'", file=sys.stderr)
         return 1
     except SystemExit as e:
-        print(f"error: {e}; create one with: datafeeder tokens create mcp --file {token_file}", file=sys.stderr)
+        print(f"error: {e}; create one with: datafeeder tokens create mcp --ttl 30d --file {token_file}", file=sys.stderr)
         return 1
 
 
 # ---- tokens ---------------------------------------------------------------------------------------------------
+def _check_token_path(path: Path) -> Path:
+    """Refuse a path with `..` or with a symlink in any existing ancestor (judged without following links)."""
+    if ".." in path.parts:
+        raise ValueError(f"{path} contains '..'; give the real path")
+    path = Path(os.path.abspath(path))
+    for anc in [path.parent, *path.parent.parents]:
+        if os.path.islink(anc):
+            raise ValueError(f"{anc} is a symlink; give the real directory")
+    return path
+
+
+def _make_parents(parent: Path):
+    """Create the missing ancestors one by one, each 0700 whatever the umask (existing ones are left as they are)."""
+    for d in reversed([a for a in [parent, *parent.parents] if not a.exists()]):
+        d.mkdir(mode=0o700)
+        os.chmod(d, 0o700)
+
+
+def _token_to_file(file_arg, call, marker):
+    """Run `call(deliver)` (a create or a rotate) and write the new secret only to a new file (mode 600, never overwritten, never through a symlink),
+    inside the rotation's transaction: a failed write commits nothing. The file is removed only if this call created it
+    and the rotation is known not to have committed; if the commit outcome is unknown and the old secret is gone, it is kept."""
+    if not file_arg or not file_arg.strip():
+        raise ValueError("--file needs a path")
+    path = _check_token_path(Path(file_arg).expanduser())
+    if os.path.lexists(path):
+        raise ValueError(f"{path} already exists; choose a new file")
+    created, delivery_failed = [], []
+    before = marker()
+
+    def deliver(token):
+        try:
+            _make_parents(path.parent)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            created.append(True)                  # set only after our own O_EXCL open succeeded
+            with os.fdopen(fd, "w") as f:
+                f.write(token + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except BaseException:
+            delivery_failed.append(True)
+            raise
+
+    def drop():
+        if created:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    try:
+        call(deliver)
+    except BaseException as e:
+        if delivery_failed or not created:
+            drop()                                # failed before the commit
+        else:
+            try:
+                unchanged = marker() == before
+            except BaseException:
+                unchanged = False
+            if unchanged:
+                drop()
+            else:
+                raise ValueError(f"the commit outcome is unknown ({type(e).__name__}); the file was kept at {path}") from None
+        if isinstance(e, OSError):
+            raise ValueError(f"cannot write {path}: {e.strerror or e}; nothing was changed") from None
+        raise
+
+
+def _rotate_to_file(auth, selector, grace, file_arg):
+    return _token_to_file(file_arg, lambda deliver: auth.rotate(selector, grace, deliver=deliver),
+                          lambda: auth.secret_marker(selector))
+
+
+def _create_to_file(auth, name, scopes, ttl, file_arg):
+    active = lambda: any(t.name == name and t.revoked_at is None for t in auth.list())
+    return _token_to_file(file_arg, lambda deliver: auth.create(name, scopes, ttl=ttl, deliver=deliver), active)
+
+
 def _tokens(args, instance, clock, out):
+    if args.tokens_cmd == "create" and not (args.ttl or "").strip():
+        out("usage error: tokens create needs --ttl (for example --ttl 30d, maximum 90d)")
+        return 2
     store = dbconfig.open_store(instance, clock) if dbconfig.resolve(instance).kind == "postgres" else None
     auth = dbconfig.open_auth(instance, store, clock) if store else AuthStore(instance.auth_db, clock)
     try:
         cmd = args.tokens_cmd
         if cmd == "create":
-            if args.file:
-                path = Path(args.file).expanduser()
-                if path.exists():
-                    raise ValueError(f"{path} already exists; remove it first or rotate the token")
-                path.parent.mkdir(parents=True, exist_ok=True)
-            _, token = auth.create(args.name, args.scopes, args.ttl)
-            if args.file:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    f.write(token + "\n")
-                out(f"token {args.name} written to {path} (mode 600); it is not shown")
+            if args.file is not None:
+                _create_to_file(auth, args.name, args.scopes, args.ttl, args.file)
+                out(f"token {args.name} written to {Path(args.file).expanduser()} (mode 600); it is not shown")
             else:
+                _, token = auth.create(args.name, args.scopes, ttl=args.ttl)
                 out(token)
                 out("this is the only time the token is shown; give it to the reader as a Bearer token", )
         elif cmd == "list":
@@ -1243,10 +1319,24 @@ def _tokens(args, instance, clock, out):
         elif cmd == "revoke":
             out(f"revoked {auth.revoke(args.name)}")
         elif cmd == "rotate":
-            _, token = auth.rotate(args.name, parse_ttl(args.grace) if args.grace else timedelta(0))
-            out(token)
+            grace = parse_ttl(args.grace) if args.grace else timedelta(0)
+            if args.file is None:
+                _, token = auth.rotate(args.name, grace)
+                out(token)
+            else:
+                _rotate_to_file(auth, args.name, grace, args.file)
+                out(str(Path(args.file).expanduser()))
+        elif args.json:
+            if not args.user:
+                raise ValueError("--json needs --user NAME")
+            if args.failed or args.limit is not None:
+                out("usage error: tokens audit --user/--json cannot be combined with --failed or --limit")
+                return 2
+            out(json.dumps(auth.user_tokens(args.user)))
+        elif args.user:
+            raise ValueError("--user is only for --json")
         else:
-            for r in auth.audit(failed_only=args.failed, limit=args.limit):
+            for r in auth.audit(failed_only=args.failed, limit=50 if args.limit is None else args.limit):
                 out(f"{r.at:%Y-%m-%d %H:%M:%S} {r.event:8} {'ok ' if r.ok else 'DENY'} {r.name or '-':16} {r.detail}")
         return 0
     finally:
@@ -1477,16 +1567,19 @@ def build_parser():
     tc = ts.add_parser("create", help="create a token (shown once)")
     tc.add_argument("name")
     tc.add_argument("--scopes", default="read", help="comma list; the only scope is read")
-    tc.add_argument("--ttl", help="for example 30d (default 30d, maximum 90d)")
+    tc.add_argument("--ttl", help="required, for example 30d (maximum 90d)")
     tc.add_argument("--file", help="write the token to this new file (mode 600) instead of printing it")
     ts.add_parser("list")
     ts.add_parser("revoke").add_argument("name")
     tr = ts.add_parser("rotate", help="new secret for an existing token")
     tr.add_argument("name")
     tr.add_argument("--grace", help="keep the old secret valid for this long, for example 1h (maximum 1d)")
+    tr.add_argument("--file", help="write the new secret to this new file (mode 600) instead of printing it; prints the path")
     ta = ts.add_parser("audit", help="the token audit log")
     ta.add_argument("--failed", action="store_true")
-    ta.add_argument("--limit", type=int, default=50)
+    ta.add_argument("--user", help="with --json: this user's tokens (NAME or NAME.service)")
+    ta.add_argument("--json", action="store_true", help="print the user's tokens as a JSON list (never a secret or hash)")
+    ta.add_argument("--limit", type=int, help="newest N rows (default 50)")
     return p
 
 

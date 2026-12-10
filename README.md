@@ -38,11 +38,11 @@ Or by hand with the CLI (`.venv/bin/datafeeder`):
     datafeeder collect backfill --days 3650 NVDA       # add OLDER bars to a symbol already stored (revises nothing; refuses a split re-adjustment)
     datafeeder bars NVDA --limit 5 ; datafeeder symbols ; datafeeder quote NVDA
     datafeeder start                                   # background daemon on 127.0.0.1:8703
-    datafeeder tokens create analyst                   # shown once; send it as a Bearer token
+    datafeeder tokens create analyst --ttl 30d  # shown once; send it as a Bearer token
     curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8703/v1/bars/NVDA?limit=20"
 
     # for an agent (read-only tools over the same API; see docs/mcp.md)
-    datafeeder tokens create mcp --file ~/.datafeeder/secrets/mcp.token
+    datafeeder tokens create mcp --ttl 30d --file ~/.datafeeder/secrets/mcp.token
     claude mcp add datafeeder -- $PWD/.venv/bin/datafeeder mcp
 
 Tests: `./install.sh --with-tests && .venv/bin/pytest` (no network).

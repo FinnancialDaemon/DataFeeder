@@ -22,9 +22,10 @@ from datafeeder.errors import AuthError, ConfigError
 SCHEMA_VERSION = 1
 SCOPES = frozenset({"read"})
 DAY = timedelta(days=1)
-MAX_TTL, DEFAULT_TTL = 90 * DAY, 30 * DAY
+MAX_TTL = 90 * DAY
 MAX_GRACE = DAY                       # an old secret never outlives a rotation by more than this
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}\Z")
+USER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,23}\Z")
 ID_RE = re.compile(r"^[0-9a-f]{16}\Z")
 SECRET_RE = re.compile(r"^[0-9a-f]{64}\Z")
 TTL_RE = re.compile(r"^([0-9]+)([dhm])\Z")
@@ -75,6 +76,8 @@ class AuditRow:
 
 def parse_ttl(text) -> timedelta:
     """'30d', '12h' or '90m' -> timedelta."""
+    if text is None:
+        raise AuthError("ttl is required: use a number and d, h or m (for example 30d)")
     if isinstance(text, timedelta):
         ttl = text
     else:
@@ -181,7 +184,7 @@ class AuthStore:
         return row
 
     # ---- operations ----------------------------------------------------------------------
-    def create(self, name, scopes=("read",), ttl=None):
+    def create(self, name, scopes=("read",), *, ttl, deliver=None):
         """Create a token. Returns (id, token_string); the string is shown once and never stored."""
         def deny(message):
             self._deny("create", message, name=name)
@@ -195,7 +198,7 @@ class AuthStore:
         if bad:
             deny(f"scope not allowed: {', '.join(bad)}; known: {', '.join(sorted(SCOPES))}")
         try:
-            ttl = DEFAULT_TTL if ttl is None else parse_ttl(ttl)
+            ttl = parse_ttl(ttl)      # required: no library default; None is refused
         except AuthError as e:
             deny(str(e))
         if ttl > MAX_TTL:
@@ -211,6 +214,8 @@ class AuthStore:
                                  "VALUES (?,?,?,?,?,?)",
                                  (token_id, name, json.dumps(scopes), _sha(secret), _ts(now), _ts(now + ttl)))
                 self._audit("create", token_id=token_id, name=name, detail=f"scopes={','.join(scopes)} ttl={ttl}")
+                if deliver is not None:
+                    deliver(f"df_{token_id}_{secret}")
         except self._integrity:  # another process created the same name between our check and insert
             deny(f"an active token named {name!r} exists; revoke or rotate it first")
         return token_id, f"df_{token_id}_{secret}"
@@ -270,9 +275,9 @@ class AuthStore:
         infos = [self._info(r) for r in self._db.execute("SELECT * FROM tokens ORDER BY created_at, name")]
         return [i for i in infos if not active_only or i.status(now) == "active"]
 
-    def rotate(self, selector, grace=timedelta(0)):
+    def rotate(self, selector, grace=timedelta(0), deliver=None):
         """New secret, same id and scopes; expiry restarts from now with the same lifetime. The old secret stays
-        valid for `grace`."""
+        valid for `grace`. `deliver(token)`, when given, runs inside the transaction: if it raises, nothing is committed."""
         row = self._get(selector)
         ctx = {"token_id": row["id"], "name": row["name"]}
         if row["revoked_at"] is not None:
@@ -291,6 +296,8 @@ class AuthStore:
             self._db.execute("UPDATE tokens SET secret_hash=?, prev_hash=?, prev_valid_until=?, expires_at=? WHERE id=?",
                              (_sha(secret), prev_hash, prev_until, _ts(now + lifetime), row["id"]))
             self._audit("rotate", detail=f"grace={grace}", **ctx)
+            if deliver is not None:
+                deliver(f"df_{row['id']}_{secret}")
         return row["id"], f"df_{row['id']}_{secret}"
 
     def revoke(self, selector):
@@ -301,6 +308,19 @@ class AuthStore:
             self._db.execute("UPDATE tokens SET revoked_at=? WHERE id=?", (_ts(self._now()), row["id"]))
             self._audit("revoke", token_id=row["id"], name=row["name"])
         return row["id"]
+
+    def secret_marker(self, selector):
+        """An opaque marker of the live secret (its hash), for the caller to compare before and after a rotation. Never shown."""
+        return self._get(selector)["secret_hash"]
+
+    def user_tokens(self, user):
+        """The tokens of one user (`<user>` or `<user>.<service>`) as plain dicts. Never a secret or a hash."""
+        if not isinstance(user, str) or not USER_RE.match(user):
+            raise AuthError("bad user name: use [a-z][a-z0-9_-]{0,23}")
+        now = self._now()
+        return [{"name": t.name, "status": t.status(now), "expires": _ts(t.expires_at), "calls": t.call_count,
+                 "last_used": _ts(t.last_used_at) if t.last_used_at else None}
+                for t in self.list() if t.name == user or t.name.startswith(user + ".")]
 
     def audit(self, since=None, token=None, failed_only=False, limit=None):
         sql, args = "SELECT * FROM audit WHERE 1=1", []

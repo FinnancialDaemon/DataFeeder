@@ -238,7 +238,7 @@ if [ "$TOKEN_REQ" -eq 1 ]; then
   if [ -e "$TOKEN_FILE" ]; then
     echo "skipped: $TOKEN_FILE already exists (never overwritten; remove it or use 'tokens rotate' to renew)"
   else
-    df tokens create "$TOKEN_NAME" --file "$TOKEN_FILE"
+    df tokens create "$TOKEN_NAME" --ttl 30d --file "$TOKEN_FILE"
   fi
 fi
 

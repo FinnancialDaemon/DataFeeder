@@ -175,7 +175,7 @@ def live(tmp_path):
     store.append_quote("NVDA", {"ts": "2026-11-03T11:45:00", "source": "cboe", "price": 111.5, "bid": 111.4, "ask": 111.6,
                                 "volume": 7.0, "prev_close": 110.0})
     auth = AuthStore(tmp_path / "auth.db", clock)
-    token = auth.create("mcp", ["read"])[1]
+    token = auth.create("mcp", ["read"], ttl="30d")[1]
     auth.close()
     server = df_api.make_server(FeederContext(store, tmp_path / "auth.db", clock))
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -235,7 +235,7 @@ def test_cli_command_with_a_missing_token_explains_and_prints_nothing_on_stdout(
     assert df_cli.run(args, inst) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "tokens create mcp --file" in captured.err
+    assert "tokens create mcp --ttl 30d --file" in captured.err
 
 
 def test_without_the_mcp_package_the_command_explains_and_the_rest_still_imports(tmp_path, monkeypatch, capsys):
@@ -308,7 +308,7 @@ def test_end_to_end_futures_front_alias_and_errors(tmp_path):
     store.append_bars("ES:FUT:2026-12", "1d", [bar("2026-11-06", 7402.0)], source="fakefut")
     futures.adopt_example(store, "ES", actor="t", reason="t")
     auth = AuthStore(tmp_path / "auth.db", clock)
-    token = auth.create("mcp", ["read"])[1]
+    token = auth.create("mcp", ["read"], ttl="30d")[1]
     auth.close()
     server = df_api.make_server(FeederContext(store, tmp_path / "auth.db", clock))
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)

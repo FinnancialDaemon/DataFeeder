@@ -312,7 +312,7 @@ def api_env(tmp_path):
     store = MarketStore(tmp_path / "market.db", clock)
     auth_db = tmp_path / "auth.db"
     a = AuthStore(auth_db, clock)
-    token = a.create("reader", ["read"])[1]
+    token = a.create("reader", ["read"], ttl="30d")[1]
     a.close()
     ctx = FeederContext(store, auth_db, clock)
     app = FeederApp(ctx)

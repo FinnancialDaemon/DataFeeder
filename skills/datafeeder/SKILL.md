@@ -73,7 +73,7 @@ report them, do not infer a recommendation from them. You cannot change them; th
 ## What to say when it cannot answer
 
 - 401 or 403: the token is wrong or lacks the `read` scope. Tell the user to run
-  `datafeeder tokens create mcp --file <path>`. You cannot fix it.
+  `datafeeder tokens create mcp --ttl 30d --file <path>`. You cannot fix it.
 - "unreachable": the daemon is down (`datafeeder start`).
 - Symbol missing from `list_symbols`: the user chooses what is collected (`datafeeder watch add SYMBOL`). Report the gap;
   do not fill it from memory.

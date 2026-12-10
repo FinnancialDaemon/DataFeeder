@@ -519,7 +519,7 @@ def test_cli_lookup_json_and_next_day_incremental_relookup(inst, cli_tok):
 def test_api_lists_adhoc_symbols_and_has_no_write_route(store, tok, clock, tmp_path):
     do(store, tok, clock)
     auth = AuthStore(tmp_path / "auth.db", clock)
-    secret = auth.create("reader", ["read"])[1]
+    secret = auth.create("reader", ["read"], ttl="30d")[1]
     auth.close()
     app = df_api.FeederApp(df_api.FeederContext(store, tmp_path / "auth.db", clock))
     hdr = {"Authorization": f"Bearer {secret}"}

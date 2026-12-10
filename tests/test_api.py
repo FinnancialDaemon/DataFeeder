@@ -28,7 +28,7 @@ class Env:
         self.store = MarketStore(tmp_path / "market.db", self.clock)
         self.auth_db = tmp_path / "auth.db"
         a = AuthStore(self.auth_db, self.clock)
-        self.tokens = {"reader": a.create("reader", ["read"])[1]}
+        self.tokens = {"reader": a.create("reader", ["read"], ttl="30d")[1]}
         a.close()
         self.app = FeederApp(FeederContext(self.store, self.auth_db, self.clock))
         self.store.append_bars("NVDA", "1d", [bar(f"2026-10-{d:02d}", 100 + d) for d in range(1, 11)])
@@ -71,7 +71,7 @@ def test_auth_and_scope(env):
     assert body["provider"] == "datafeeder" and body["quality"] == "n/a"
     # a valid token that lacks the scope is 403 (forge one with another scope in the table)
     a = AuthStore(env.auth_db, env.clock)
-    _, tok = a.create("other", ["read"])
+    _, tok = a.create("other", ["read"], ttl="30d")
     a._db.execute("UPDATE tokens SET scopes='[\"admin\"]' WHERE name='other'")
     a._db.commit()
     a.close()
@@ -81,8 +81,8 @@ def test_auth_and_scope(env):
 
 def test_revoked_and_expired_tokens_are_401(env):
     a = AuthStore(env.auth_db, env.clock)
-    _, t1 = a.create("t1", ["read"], "1d")
-    _, t2 = a.create("t2", ["read"])
+    _, t1 = a.create("t1", ["read"], ttl="1d")
+    _, t2 = a.create("t2", ["read"], ttl="30d")
     a.revoke("t2")
     a.close()
     assert env.get("/v1/symbols", who=t2)[1]["reason"] == "token revoked"

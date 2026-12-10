@@ -487,8 +487,8 @@ def test_end_to_end_against_the_real_eventhub(inst, tmp_path):
         return subprocess.run([str(HUB), "--port", str(port), *a], env=env, capture_output=True, text=True, timeout=30)
 
     pub, rd = tmp_path / "pub.token", tmp_path / "read.token"
-    assert hub("tokens", "create", "datafeeder", "--scopes", "publish", "--source", "datafeeder", "--file", str(pub)).returncode == 0
-    assert hub("tokens", "create", "reader", "--scopes", "read", "--file", str(rd)).returncode == 0
+    assert hub("tokens", "create", "datafeeder", "--ttl", "30d", "--scopes", "publish", "--source", "datafeeder", "--file", str(pub)).returncode == 0
+    assert hub("tokens", "create", "reader", "--ttl", "30d", "--scopes", "read", "--file", str(rd)).returncode == 0
     assert hub("watch", "add", "AAPL").returncode == 0
     proc = subprocess.Popen([str(HUB), "--port", str(port), "run"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

@@ -428,7 +428,7 @@ def app(store, clock, tmp_path):
     put(store, mk("2025-10-30", "2025-09-30", est=1.77, act=1.85),
         mk("2026-01-29"), mk("2027-01-28", "2026-12-31"))
     auth = AuthStore(tmp_path / "auth.db", clock)
-    secret = auth.create("reader", ["read"])[1]
+    secret = auth.create("reader", ["read"], ttl="30d")[1]
     auth.close()
     a = df_api.FeederApp(df_api.FeederContext(store, tmp_path / "auth.db",
                                               clock))
