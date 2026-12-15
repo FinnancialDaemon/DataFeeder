@@ -171,7 +171,10 @@ def test_pidfile_guard_refuses_a_second_daemon_and_removes_a_stale_file(inst):
     assert daemon.read_pid(inst) is None
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux /proc/<pid>/stat zombie state")
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="Linux /proc/<pid>/stat zombie state",
+)
 def test_pid_alive_treats_linux_zombie_as_stopped():
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     try:
