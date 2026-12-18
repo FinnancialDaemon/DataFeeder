@@ -240,6 +240,25 @@ def _sleeper(inst, name):
     return subprocess.Popen([sys.executable, str(script)])
 
 
+def _kernel_thread_pid():
+    """A live pid with empty /proc/<pid>/cmdline (a kernel thread)."""
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == os.getpid():
+            continue
+        cmdline = f"/proc/{pid}/cmdline"
+        try:
+            with open(cmdline, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if raw == b"" and daemon.pid_alive(pid):
+            return pid
+    return None
+
+
 def test_a_pid_that_is_not_a_datafeeder_is_stale_and_stop_never_signals_it(inst):
     inst.run_dir.mkdir(parents=True)
     other = _sleeper(inst, "unrelated")
@@ -269,6 +288,48 @@ def test_stop_signals_a_real_datafeeder_process(inst):
     finally:
         mine.kill()
         mine.wait()
+
+
+def test_read_pid_never_returns_or_signals_a_foreign_pid(inst):
+    """A foreign process in the pidfile must yield None from read_pid() and must
+    not be signaled, even when its cmdline is still empty right after Popen (the
+    fork/exec window the rejected empty-cmdline->True fix mishandled by returning
+    the foreign pid, which cli._stop() would then SIGTERM).
+
+    read_pid() is polled immediately after Popen: under the rejected approach an
+    empty cmdline is mistaken for a datafeeder and the foreign pid is returned;
+    under the fix every call returns None and the child stays alive."""
+    inst.run_dir.mkdir(parents=True)
+    foreign = _sleeper(inst, "unrelated")
+    try:
+        inst.pidfile.write_text(str(foreign.pid))
+        for _ in range(25):
+            assert daemon.read_pid(inst) is None
+            assert not inst.pidfile.exists()
+            assert foreign.poll() is None  # still alive: never signaled
+    finally:
+        foreign.kill()
+        foreign.wait()
+
+
+def test_read_pid_never_returns_a_kernel_thread_pid(inst):
+    """A live pid with empty /proc/<pid>/cmdline (a kernel thread) is never
+    returned by read_pid() and must never be signaled.
+
+    Under the grace-window fix, read_pid() polls the empty cmdline during the
+    grace window, then unlinks the pidfile and returns None: the pid is never
+    signaled. Under the rejected commit 38d865f, is_datafeeder() saw an empty
+    cmdline as a datafeeder (`text == "" -> True`), so read_pid() returned the
+    kernel thread's pid and cli._stop() would then SIGTERM it. This test fails
+    deterministically on 38d865f and passes on the grace-window code.
+    """
+    inst.run_dir.mkdir(parents=True)
+    pid = _kernel_thread_pid()
+    assert pid is not None, "no live empty-cmdline kernel thread on this host"
+    inst.pidfile.write_text(str(pid))
+    assert daemon.read_pid(inst) is None
+    assert not inst.pidfile.exists()
+    assert daemon.pid_alive(pid)  # still alive: never signaled
 
 
 def test_pidfile_is_created_exclusively_and_the_loser_does_not_remove_the_winners(inst):

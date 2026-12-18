@@ -23,6 +23,12 @@ from datafeeder import dbconfig
 
 TICK_POLL_S = 1.0
 
+# Grace window for read_pid(): a live process caught in its fork/exec window
+# has an empty /proc/<pid>/cmdline. Poll briefly for it to become non-empty and
+# re-apply the datafeeder match before declaring the pidfile stale.
+READ_PID_GRACE_S = 2.0
+READ_PID_POLL_S = 0.02
+
 
 class StoreSettings:
     """The scheduler's inputs, read from market.db on each call."""
@@ -196,9 +202,26 @@ def is_datafeeder(pid: int) -> bool:
     return bool(_CMD_RE.search(text))
 
 
+def _cmdline_text(pid: int) -> str | None:
+    """/proc/<pid>/cmdline as a string, or None when it cannot be read."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return raw.replace(b"\0", b" ").decode("utf-8", "replace")
+
+
 def read_pid(instance):
-    """The pid in the pidfile when that process is alive and is a datafeeder, else None (a stale file, or one whose pid
-    now belongs to another program, is removed)."""
+    """The pid in the pidfile when that process is alive and is a datafeeder,
+    else None (a stale file, or one whose pid now belongs to another program,
+    is removed).
+
+    A live pid whose cmdline is still empty (a process caught in its fork/exec
+    window) is given a short grace window: the cmdline is polled until it
+    becomes non-empty and the existing datafeeder match is applied. The pidfile
+    is treated as stale (unlinked, None returned) only when the process is gone
+    or, after the grace window, the cmdline is still empty or non-matching. A
+    foreign process is therefore never returned and never signaled."""
     try:
         text = instance.pidfile.read_text().strip()
         pid = int(text)
@@ -208,8 +231,18 @@ def read_pid(instance):
         if text:                                   # garbage (an empty file may be a starter between create and write)
             instance.pidfile.unlink(missing_ok=True)
         return None
-    if pid_alive(pid) and is_datafeeder(pid):
-        return pid
+    if not pid_alive(pid):
+        instance.pidfile.unlink(missing_ok=True)
+        return None
+    deadline = time.time() + READ_PID_GRACE_S
+    while time.time() < deadline:
+        cmdline = _cmdline_text(pid)
+        if cmdline and cmdline.strip():
+            # exec finished: the match is definitive
+            if is_datafeeder(pid):
+                return pid
+            break  # non-empty but non-matching: a foreign process
+        time.sleep(READ_PID_POLL_S)  # empty or unreadable: keep waiting
     instance.pidfile.unlink(missing_ok=True)
     return None
 
