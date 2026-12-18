@@ -182,33 +182,33 @@ def pid_alive(pid: int) -> bool:
 _CMD_RE = re.compile(r"(?:^|\s)-m\s+datafeeder(?:\s|$)|(?:^|[\s/])datafeeder(?:\s|$)")
 
 
+def _cmdline_text(pid: int) -> str | None:
+    """/proc/<pid>/cmdline as a string, falling back to `ps` when /proc is
+    unavailable (macOS), or None on total failure."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        try:
+            r = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True, text=True, timeout=5,
+            )
+            return r.stdout if r.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return raw.replace(b"\0", b" ").decode("utf-8", "replace")
+
+
 def is_datafeeder(pid: int) -> bool:
     """True when `pid`'s command line looks like a datafeeder process. Unknown (no `ps`, no /proc, or the process just
     ended while asking) counts as True for a live pid: a doubtful pidfile must keep refusing a second daemon, but `stop`
     only signals a pid this function accepted, so a reused pid of another program is never sent SIGTERM."""
     if pid == os.getpid():
         return True
-    text = None
-    try:
-        text = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
-    except OSError:
-        try:
-            r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
-            text = r.stdout if r.returncode == 0 else None
-        except (OSError, subprocess.SubprocessError):
-            return True
+    text = _cmdline_text(pid)
     if text is None:
         return True
     return bool(_CMD_RE.search(text))
-
-
-def _cmdline_text(pid: int) -> str | None:
-    """/proc/<pid>/cmdline as a string, or None when it cannot be read."""
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return None
-    return raw.replace(b"\0", b" ").decode("utf-8", "replace")
 
 
 def read_pid(instance):
@@ -221,7 +221,10 @@ def read_pid(instance):
     becomes non-empty and the existing datafeeder match is applied. The pidfile
     is treated as stale (unlinked, None returned) only when the process is gone
     or, after the grace window, the cmdline is still empty or non-matching. A
-    foreign process is therefore never returned and never signaled."""
+    pid whose cmdline stays empty for the full grace window is therefore
+    accepted as stale and documented as such: read_pid() returns None and
+    removes the file rather than signaling it. A foreign process is never
+    returned and never signaled."""
     try:
         text = instance.pidfile.read_text().strip()
         pid = int(text)
