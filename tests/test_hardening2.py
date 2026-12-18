@@ -240,6 +240,29 @@ def _sleeper(inst, name):
     return subprocess.Popen([sys.executable, str(script)])
 
 
+def _kernel_thread_pid():
+    """A live pid with empty /proc/<pid>/cmdline (a kernel thread)."""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == os.getpid():
+            continue
+        cmdline = f"/proc/{pid}/cmdline"
+        try:
+            with open(cmdline, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if raw == b"" and daemon.pid_alive(pid):
+            return pid
+    return None
+
+
 def test_a_pid_that_is_not_a_datafeeder_is_stale_and_stop_never_signals_it(inst):
     inst.run_dir.mkdir(parents=True)
     other = _sleeper(inst, "unrelated")
@@ -269,6 +292,58 @@ def test_stop_signals_a_real_datafeeder_process(inst):
     finally:
         mine.kill()
         mine.wait()
+
+
+def test_read_pid_never_returns_or_signals_a_foreign_pid(inst):
+    """A foreign process in the pidfile must yield None from read_pid() and
+    not be signaled, even when its cmdline is empty right after Popen (the
+    fork/exec window). Under the rejected empty-cmdline->True fix, read_pid()
+    returned the foreign pid, which cli._stop() would then SIGTERM.
+
+    read_pid() is polled right after Popen: under the rejected approach an
+    empty cmdline is mistaken for a datafeeder and the foreign pid is returned;
+    under the fix every call returns None and the child stays alive."""
+    inst.run_dir.mkdir(parents=True)
+    foreign = _sleeper(inst, "unrelated")
+    try:
+        inst.pidfile.write_text(str(foreign.pid))
+        for _ in range(25):
+            assert daemon.read_pid(inst) is None
+            assert not inst.pidfile.exists()
+            assert foreign.poll() is None  # still alive: never signaled
+    finally:
+        foreign.kill()
+        foreign.wait()
+
+
+def test_read_pid_never_returns_a_kernel_thread_pid(inst, monkeypatch):
+    """A live pid with empty /proc/<pid>/cmdline (a kernel thread) is never
+    returned by read_pid() and must never be signaled.
+
+    On Linux the test uses a real empty-cmdline kernel thread found in /proc.
+    On hosts without one (e.g. macOS) it falls back to monkeypatching
+    daemon._cmdline_text to return "" for a real live foreign child
+    (subprocess sleep). Under the rejected commit 38d865f, is_datafeeder() saw
+    an empty cmdline as a datafeeder, so read_pid() returned the pid; under the
+    grace-window code read_pid polls, then unlinks and returns None. In either
+    case read_pid() is None, the pidfile is removed, and the child stays alive.
+    """
+    inst.run_dir.mkdir(parents=True)
+    pid = _kernel_thread_pid()
+    child = None
+    if pid is None:
+        child = _sleeper(inst, "unrelated")
+        pid = child.pid
+        monkeypatch.setattr(daemon, "_cmdline_text", lambda p: "")
+    try:
+        inst.pidfile.write_text(str(pid))
+        assert daemon.read_pid(inst) is None
+        assert not inst.pidfile.exists()
+        assert daemon.pid_alive(pid)  # still alive: never signaled
+    finally:
+        if child is not None:
+            child.kill()
+            child.wait()
 
 
 def test_pidfile_is_created_exclusively_and_the_loser_does_not_remove_the_winners(inst):
