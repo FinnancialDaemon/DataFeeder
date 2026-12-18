@@ -242,7 +242,11 @@ def _sleeper(inst, name):
 
 def _kernel_thread_pid():
     """A live pid with empty /proc/<pid>/cmdline (a kernel thread)."""
-    for name in os.listdir("/proc"):
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in names:
         if not name.isdigit():
             continue
         pid = int(name)
