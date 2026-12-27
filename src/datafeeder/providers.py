@@ -871,6 +871,9 @@ def _valid_calendar_symbol(raw: str) -> str | None:
 # Tested live 2026-11-25: GET https://www.alphavantage.co/query?function=EARNINGS_CALENDAR&horizon=3month&apikey=... returns the
 # full 3-month forward calendar across all symbols in ONE CSV response with header:
 # symbol,name,reportDate,fiscalDateEnding,estimate,currency[,timeOfTheDay].
+# Primary earnings provider per D-2026-12-26-13/-19 (free tier 25 requests/day, so the daily batch in earnings.py caches the
+# day's answer); the fallback when that quota is exhausted is the Finnhub free US calendar (60 calls/min) - a note only, no
+# adapter here (earnings.FINNHUB_FALLBACK). The key is read from a file path only, never printed or stored.
 ALPHAVANTAGE_HOST = "www.alphavantage.co"
 ALPHAVANTAGE_URL = f"https://{ALPHAVANTAGE_HOST}/query"
 ALPHAVANTAGE_TOKEN_FILE = "alphavantage.token"

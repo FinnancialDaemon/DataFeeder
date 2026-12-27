@@ -116,6 +116,13 @@ CREATE TABLE IF NOT EXISTS earnings_log (
 );
 CREATE INDEX IF NOT EXISTS earnings_log_symbol ON earnings_log (symbol, report_date, id);
 CREATE INDEX IF NOT EXISTS earnings_report_date ON earnings (report_date, symbol);
+-- Analyst ratings (ratings.py): append-only raw vendor rows, one row per provider revision; never an UPDATE, never a
+-- delete. rating is one of the six Rating levels (ratings.py), target is the provider's price target (NULL when absent).
+CREATE TABLE IF NOT EXISTS ratings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, rating TEXT NOT NULL, target REAL,
+    provider TEXT NOT NULL, ts TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ratings_symbol_ts ON ratings (symbol, ts, id);
 """
 # Newest quote per symbol (ties on ts: the smaller source name, as `last_quote` always chose). Plain SQL for both backends.
 LATEST_QUOTE_FILL = (
@@ -132,7 +139,8 @@ QUOTE_FIELDS = ("symbol", "ts", "source", "price", "bid", "ask", "volume", "prev
 
 
 TABLES = ("bars", "quotes", "source_health", "settings", "settings_history", "bars_log", "adjustment_events", "levels",
-          "lists", "list_members", "lists_history", "outbox", "sink_state", "adhoc_symbols", "earnings", "earnings_log")
+          "lists", "list_members", "lists_history", "outbox", "sink_state", "adhoc_symbols", "earnings", "earnings_log",
+          "ratings")
 EARNINGS_COLUMNS = ("symbol", "report_date", "period_end", "timing", "currency", "estimate", "actual",
                     "market_cap", "num_estimates", "provider", "fetched_at")
 EARNINGS_MARKS = ("unconfirmed_since", "moved_to")      # of the current view only, never of `earnings_log`
@@ -931,3 +939,48 @@ class MarketStore:
         with self._lock:
             return [dict(r) for r in self.db.execute(
                 f"SELECT {', '.join(EARNINGS_COLUMNS)}, event FROM earnings_log WHERE symbol=? ORDER BY id", (symbol,)).fetchall()]
+
+    # analyst ratings (ratings.py) -----------------------------------------------------------------------------------
+    def ratings_write(self, rows, provider: str, *, ts: str | None = None) -> dict:
+        """Append rating rows ({symbol, rating, target}) in one transaction; append-only: no UPDATE, no delete.
+        A row identical (rating and target) to the provider's newest row of the symbol is not appended again
+        (unchanged); a revision is a new row. `ts` defaults to now. Returns {appended, unchanged, skipped}."""
+        stamp = ts or fmt_time(self.clock.now())
+        counts = {"appended": 0, "unchanged": 0, "skipped": 0}
+        with self._lock, self.db:
+            for r in rows:
+                sym, rating, target = str(r.get("symbol") or ""), str(r.get("rating") or ""), r.get("target")
+                if not sym or not rating or len(rating) > 30:
+                    counts["skipped"] += 1
+                    continue
+                if target is not None and (isinstance(target, bool) or not isinstance(target, (int, float))
+                                           or not math.isfinite(target)):
+                    counts["skipped"] += 1
+                    continue
+                last = self.db.execute(
+                    "SELECT rating, target FROM ratings WHERE symbol=? AND provider=? ORDER BY ts DESC, id DESC LIMIT 1",
+                    (sym, provider)).fetchone()
+                same = (last is not None and last["rating"] == rating
+                        and ((last["target"] is None and target is None)
+                             or (last["target"] is not None and target is not None
+                                 and last["target"] == float(target))))
+                if same:
+                    counts["unchanged"] += 1
+                    continue
+                self.db.execute(
+                    "INSERT INTO ratings (symbol, rating, target, provider, ts) VALUES (?,?,?,?,?)",
+                    (sym, rating, None if target is None else float(target), provider, stamp))
+                counts["appended"] += 1
+        return counts
+
+    def read_ratings(self, symbol: str, limit: int | None = None) -> list[dict]:
+        """The stored rating rows of `symbol`, newest first (`ts`, then `id`); with `limit`, the last `limit` of them."""
+        sql = "SELECT id, symbol, rating, target, provider, ts FROM ratings WHERE symbol=?"
+        args: list = [symbol]
+        if limit is None:
+            sql += " ORDER BY ts DESC, id DESC"
+        else:
+            sql = f"SELECT * FROM ({sql} ORDER BY ts DESC, id DESC LIMIT ?) t ORDER BY ts DESC, id DESC"
+            args.append(int(limit))
+        with self._lock:
+            return [dict(r) for r in self.db.execute(sql, args).fetchall()]

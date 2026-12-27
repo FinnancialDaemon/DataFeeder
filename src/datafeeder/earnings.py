@@ -24,12 +24,20 @@ dropped that an enriching source lists on another date shows that date as
 Readers still get an unconfirmed date, labelled (`confirmed: false`, and
 `moved_to` when the answer placed that report on another date); only the
 Analysts' earnings filter leaves it out.
+
+Daily batch (D-2026-12-26-13/-19): the full calendar is fetched once a day
+with `collect_calendar_daily`, which caches the day's raw answer in the
+settings and reuses it for the rest of the day, so a repeat run costs no
+API quota (Alpha Vantage free tier: 25 requests/day). Fallback when that
+quota is gone: the Finnhub free US earnings calendar (60 calls/min) -
+noted here per D-2026-12-26-13, not implemented (FINNHUB_FALLBACK).
 """
 import re
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
 from datafeeder import lists, market
+from datafeeder.fetch import Response
 from datafeeder.lookup import _clean
 
 BATCH = 50          # symbols per calendar request (keeps the URL short)
@@ -46,6 +54,13 @@ CALENDAR_FIELDS = ("symbol", "report_date", "period_end", "timing",
 SUSPECT_MIN_ROWS = 20
 SUSPECT_SHARE = 0.75
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+# The fallback when the Alpha Vantage daily quota (25 requests/day, free
+# tier) is exhausted: the Finnhub free US earnings calendar, 60 calls/min
+# (D-2026-12-26-13/-19). A note only: no Finnhub adapter exists in this repo.
+FINNHUB_FALLBACK = ("finnhub free US earnings calendar (60 calls/min), "
+                    "used when the alphavantage quota is exhausted "
+                    "(D-2026-12-26-13/-19); not implemented here")
+CALENDAR_CACHE_KEY = "earnings.calendar_cache"
 
 
 def check_day(text, what: str) -> str:
@@ -335,3 +350,57 @@ def collect_calendar(store, provider, fetcher, clock, start: str,
             by_day=bool(getattr(provider, "earnings_by_day", False)))
     res["symbols_count"] = len({r["symbol"] for r in all_rows})
     return res
+
+
+class _RecordingFetcher:
+    """Wraps a fetcher and keeps the text of the last successful answer."""
+
+    def __init__(self, fetcher):
+        self._fetcher, self.text = fetcher, None
+
+    def fetch(self, request):
+        response = self._fetcher.fetch(request)
+        self.text = response.text
+        return response
+
+
+def collect_calendar_daily(store, provider, fetcher, clock, start: str,
+                           end: str) -> dict:
+    """The daily batch fetch of the full calendar: at most one request per day.
+    The first successful single-request answer of the day (market today) is
+    cached in the settings keyed by provider and window and reused for the
+    rest of the day, so a repeat run costs no API quota (Alpha Vantage free
+    tier: 25 requests/day, D-2026-12-26-13/-19). Providers asked a day at a
+    time are not cached. Returns the `collect_calendar` report plus `cache`
+    ("hit" when the cached answer was stored, "miss" otherwise). Fallback
+    when the quota is gone: FINNHUB_FALLBACK (a note, not implemented)."""
+    start, end = check_day(start, "from"), check_day(end, "to")
+    day = market_today(store, clock).isoformat()
+    key = f"{CALENDAR_CACHE_KEY}.{provider.name}.{start}..{end}"
+    cached = store.get_setting(key, None)
+    single = not getattr(provider, "earnings_by_day", False)
+    if single and isinstance(cached, dict) and cached.get("day") == day \
+            and isinstance(cached.get("text"), str):
+        res = collect_calendar(store, provider, _StaticFetcher(cached["text"]),
+                               clock, start, end)
+        res["cache"] = "hit"
+        res["requests"] = 0        # no HTTP was made: the cached answer was parsed
+        return res
+    recorder = _RecordingFetcher(fetcher)
+    res = collect_calendar(store, provider, recorder, clock, start, end)
+    res["cache"] = "miss"
+    if single and not res["errors"] and recorder.text is not None:
+        store.set_setting(key, {"day": day, "provider": provider.name,
+                                "from": start, "to": end, "text": recorder.text},
+                          actor="datafeeder", reason="daily calendar cache")
+    return res
+
+
+class _StaticFetcher:
+    """Serves one cached answer without any HTTP."""
+
+    def __init__(self, text):
+        self.text = text
+
+    def fetch(self, request):
+        return Response(200, self.text, {})

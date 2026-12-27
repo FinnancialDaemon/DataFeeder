@@ -1038,9 +1038,15 @@ def _earnings(args, store, clock, fetcher, out):
     if own:
         fetcher = HttpFetcher(settings.stored_domains(store), contact=resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0],
                               min_interval=settings.min_interval(store))
+    if getattr(args, "daily", False) and not all_flag:
+        out("error: --daily needs --all (the daily batch caches the full-calendar answer)")
+        return 2
     try:
         if all_flag:
-            r = earnings.collect_calendar(store, provider, fetcher, clock, start, end)
+            if getattr(args, "daily", False):
+                r = earnings.collect_calendar_daily(store, provider, fetcher, clock, start, end)
+            else:
+                r = earnings.collect_calendar(store, provider, fetcher, clock, start, end)
         else:
             r = earnings.collect(symbols, store, provider, fetcher, clock, start, end)
     finally:
@@ -1052,7 +1058,8 @@ def _earnings(args, store, clock, fetcher, out):
         return 1 if r["errors"] else 0
     out(f"{r['provider']:12} earnings {r['from']} .. {r['to']}: {r['new']} new, {r['revised']} revised, {r['unchanged']} unchanged, "
         f"{r['moved']} moved, {r['unconfirmed']} no longer confirmed; {r['requests']} requests"
-        + (f"; {r['symbols_count']} symbols" if all_flag else ""))
+        + (f"; {r['symbols_count']} symbols" if all_flag else "")
+        + (f"; cache {r['cache']}" if r.get("cache") else ""))
     if not all_flag and r["symbols_without_rows"]:
         out(f"{'':12} no report in the window for: {', '.join(r['symbols_without_rows'])} (ETFs and indices have none)")
     if r.get("confirmation_skipped"):
@@ -1420,6 +1427,8 @@ def build_parser():
     ec.add_argument("--days-back", type=int, help="from = market today minus M days (with --days-ahead)")
     ec.add_argument("--days-ahead", type=int, help="to = market today plus N days (with --days-back)")
     ec.add_argument("--provider", help="adapter with an earnings calendar (default: eodhd, or alphavantage with --all)")
+    ec.add_argument("--daily", action="store_true",
+                    help="with --all: the daily batch - cache the day's answer and reuse it (no extra API quota)")
     ec.add_argument("--json", action="store_true", dest="as_json", help="print the collection report as one JSON object")
     esh = ers.add_parser("show", help="stored report dates of one symbol and the next one")
     esh.add_argument("symbol")
