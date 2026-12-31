@@ -616,7 +616,7 @@ class EodhdProvider:
     # earnings calendar (`datafeeder earnings collect`, earnings.py) ------------------------------------------------------
     def earnings_codes(self, symbols) -> dict[str, list[str]]:
         """EODHD code -> the symbols asked for under it (BRK.B and BRK-B both map to BRK-B.US, the bars mapping). An index or
-        a futures symbol has no earnings: FeedError."""
+        a futures symbol has no earnings reports: FeedError."""
         codes: dict[str, list[str]] = {}
         for raw in symbols:
             code, index = self._code(raw)
@@ -642,10 +642,10 @@ class EodhdProvider:
         list is accepted too. Tolerant per entry: an entry that is not an object, has no valid report_date or names a code not
         asked for is skipped (counted); an unreadable period_end, number or currency becomes null; an unknown timing is
         `unknown`. An answer that is not JSON or has no list is refused (nothing stored)."""
-        payload = _eodhd_json(text, "earnings")
+        payload = _eodhd_json(text, "earnings reports")
         items = payload.get("earnings") if isinstance(payload, dict) else payload
         if not isinstance(items, list):
-            raise FeedError("unreadable eodhd earnings (no list of earnings in the answer)")
+            raise FeedError("unreadable eodhd earnings reports (no list of earnings reports in the answer)")
         wanted = {str(k).upper(): v for k, v in codes.items()}
         rows, skipped = [], 0
         for item in items:
@@ -845,7 +845,7 @@ def _stock_earnings_codes(provider_name: str, symbols) -> dict[str, list[str]]:
     codes: dict[str, list[str]] = {}
     for raw in symbols:
         if futures.parse(raw) is not None:
-            raise FeedError(f"{provider_name} serves stock earnings only, not the futures symbol {raw!r}")
+            raise FeedError(f"{provider_name} serves stock earnings reports only, not the futures symbol {raw!r}")
         sym = check_symbol(raw)
         if sym.startswith("_"):
             raise FeedError(f"{raw}: an index has no earnings calendar")
@@ -924,14 +924,14 @@ class AlphaVantageProvider:
     def parse_earnings(self, text: str, codes: dict | None = None) -> tuple[list[dict], int]:
         """Parse Alpha Vantage EARNINGS_CALENDAR CSV. When `codes` is None (`--all`), keep every valid stock symbol."""
         if not isinstance(text, str):
-            raise FeedError("unreadable alphavantage earnings")
+            raise FeedError("unreadable alphavantage earnings reports")
         clean = text.lstrip("\ufeff").strip()
         if not clean or clean.startswith("{") or clean.startswith("<"):
-            raise FeedError("unreadable alphavantage earnings (expected CSV with symbol,reportDate)")
+            raise FeedError("unreadable alphavantage earnings reports (expected CSV with symbol,reportDate)")
         reader = csv.DictReader(io.StringIO(clean))
         fields = [f.strip() for f in (reader.fieldnames or ()) if isinstance(f, str)]
         if "symbol" not in fields or "reportDate" not in fields:
-            raise FeedError("unreadable alphavantage earnings (expected CSV with symbol,reportDate)")
+            raise FeedError("unreadable alphavantage earnings reports (expected CSV with symbol,reportDate)")
         wanted = {str(k).upper(): v for k, v in codes.items()} if codes is not None else None
         rows, skipped = [], 0
         for item in reader:
@@ -1021,7 +1021,7 @@ class NasdaqProvider:
     def parse_earnings(self, text: str, codes: dict | None = None, *,
                        report_date: str | None = None) -> tuple[list[dict], int]:
         """Parse Nasdaq calendar JSON for one date (`report_date` or the last requested day). `codes=None` keeps all valid symbols."""
-        payload = _json(text, "nasdaq earnings")
+        payload = _json(text, "nasdaq earnings reports")
         data = payload.get("data")
         if isinstance(data, dict):
             items = data.get("rows")
@@ -1030,7 +1030,7 @@ class NasdaqProvider:
         else:
             items = payload.get("rows")
         if not isinstance(items, list):
-            raise FeedError("unreadable nasdaq earnings (no rows list in the answer)")
+            raise FeedError("unreadable nasdaq earnings reports (no rows list in the answer)")
         default_day = _opt_date(report_date) if report_date else self._last_day
         wanted = {str(k).upper(): v for k, v in codes.items()} if codes is not None else None
         rows, skipped = [], 0

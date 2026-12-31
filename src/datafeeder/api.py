@@ -495,13 +495,13 @@ class FeederApp:
         default). `next_report_date` = the first stored report_date on or after today (market time zone), whatever the window,
         also when the latest collection did not confirm it: `next_report_confirmed` and `next_report_moved_to` say so
         (`earnings.upcoming`).
-        A symbol with no stored earnings at all is 404. Collecting is CLI-only (`datafeeder earnings collect`)."""
+        A symbol with no stored earnings reports at all is 404. Collecting is CLI-only (`datafeeder earnings collect`)."""
         _unknown(query, {"symbol", "from", "to"})
         if "symbol" not in query:
             _fail(422, "missing_field", "symbol is required", RULE)
         symbol = _symbol(query["symbol"])
         if futures_mod.is_future(symbol):
-            _fail(422, "invalid_field", "earnings exist for stocks only, not for futures symbols", RULE)
+            _fail(422, "invalid_field", "earnings reports exist for stocks only, not for futures symbols", RULE)
         start, end = _day(query, "from"), _day(query, "to")
         if start is None:
             _fail(422, "missing_field", "from is required (YYYY-MM-DD)", RULE)
@@ -517,7 +517,7 @@ class FeederApp:
             _fail(422, "invalid_field", f"to may be at most {MAX_EARNINGS_DAYS} days after from", RULE)
         store = self.ctx.store
         if not store.earnings_known(symbol):
-            _fail(404, "not_found", "no stored earnings for this symbol", "datafeeder resources")
+            _fail(404, "not_found", "no stored earnings reports for this symbol", "datafeeder resources")
         rows = store.read_earnings(symbol, start, end, MAX_EARNINGS_ITEMS)
         today = earnings_mod.market_today(store, self.ctx.clock).isoformat()
         qualities = [quality_of(lists_mod.provider_adapter(store, n) or (n if n in ADAPTERS else ""))

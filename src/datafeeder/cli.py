@@ -976,7 +976,7 @@ def _earnings(args, store, clock, fetcher, out):
                 f"act {num(r['actual']):>8}  {r['currency'] or '-':3}  ({r['provider']}, fetched {r['fetched_at']})"
                 + _unconfirmed_note(r))
         if not rows:
-            out(f"no stored earnings for {sym[0]}" + (" in that window" if (start or end) else "")
+            out(f"no stored earnings reports for {sym[0]}" + (" in that window" if (start or end) else "")
                 + " (fetch with: datafeeder earnings collect SYMBOL --from D --to D)")
         out(_next_report_line(earnings.next_report(store, sym[0], earnings.market_today(store, clock).isoformat())))
         return 0
@@ -1001,7 +1001,7 @@ def _earnings(args, store, clock, fetcher, out):
                 f"mcap {num(r['market_cap']):>12}  ests {r['num_estimates'] if r['num_estimates'] is not None else '-':>3}  ({r['provider']})"
                 + _unconfirmed_note(stored))
         if not items:
-            out(f"no stored earnings in {start} .. {end}")
+            out(f"no stored earnings reports in {start} .. {end}")
         return 0
     try:
         start, end = _earnings_window(args, store, clock)
@@ -1056,7 +1056,7 @@ def _earnings(args, store, clock, fetcher, out):
         import json
         out(json.dumps(r, sort_keys=True))
         return 1 if r["errors"] else 0
-    out(f"{r['provider']:12} earnings {r['from']} .. {r['to']}: {r['new']} new, {r['revised']} revised, {r['unchanged']} unchanged, "
+    out(f"{r['provider']:12} earnings reports {r['from']} .. {r['to']}: {r['new']} new, {r['revised']} revised, {r['unchanged']} unchanged, "
         f"{r['moved']} moved, {r['unconfirmed']} no longer confirmed; {r['requests']} requests"
         + (f"; {r['symbols_count']} symbols" if all_flag else "")
         + (f"; cache {r['cache']}" if r.get("cache") else ""))

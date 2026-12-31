@@ -301,7 +301,7 @@ def collect_calendar(store, provider, fetcher, clock, start: str,
     if not getattr(provider, "supports_calendar_earnings", False):
         raise ValueError(
             f"provider {provider.name} does not support full-calendar "
-            "earnings collection (--all)")
+            "earnings report collection (--all)")
     res = {"provider": provider.name, "from": start, "to": end,
            "requests": 0, "new": 0, "revised": 0, "unchanged": 0,
            "moved": 0, "skipped": 0, "unconfirmed": 0,
